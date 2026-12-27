@@ -1,0 +1,2210 @@
+---
+title: "Framingham: cohort construction, data cleaning, multiple imputation and outcome models (baseline exam)"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+bibliography: references.bib
+csl: vancouver.csl
+link-citations: true
+---
+
+
+<!--
+HOW TO RUN
+1. Put this .Rmd and framingham_heart_study.csv in the same folder (if the CSV is missing, it is downloaded
+   from DATA_URL in the config chunk into that folder).
+2. Open the .Rmd in RStudio and click Knit (or run rmarkdown::render("<this file>.Rmd")).
+   Knitting uses the folder of this file as the working directory, so no paths need changing.
+   references.bib and vancouver.csl (citations) are read from the same folder; if either is missing it is
+   downloaded from BIB_URL / CSL_URL in the setup chunk.
+3. Missing packages are installed automatically. The full run takes a while: 20 imputations for three
+   outcomes plus 2,000 bootstrap Cox fits for the mediation CI.
+Only the report text, Tables 1-3, Figure 1, the appendix and the session information are shown in the output;
+every other chunk runs (including all checks, which stop the knit if they fail) but its output is hidden.
+-->
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(include = FALSE, echo = FALSE, warning = FALSE, message = FALSE, fig.width = 7, fig.height = 4)
+
+# Install any missing packages, then load them.
+PACKAGES <- c("ggplot2", "dplyr", "mice", "survival", "knitr", "rmarkdown")
+missing_pkgs <- PACKAGES[!vapply(PACKAGES, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_pkgs) > 0) install.packages(missing_pkgs, repos = "https://cloud.r-project.org")
+invisible(lapply(c("ggplot2", "dplyr", "mice", "survival"), library, character.only = TRUE))
+
+# Versions the analysis was run with. Other versions should work, but results may differ slightly.
+TESTED_VERSIONS <- c(R = "4.5.1", ggplot2 = "4.0.0", dplyr = "1.1.4", mice = "3.19.0", survival = "3.8-3")
+installed <- c(R = paste(R.version$major, R.version$minor, sep = "."),
+               sapply(names(TESTED_VERSIONS)[-1], function(p) as.character(packageVersion(p))))
+if (any(installed != TESTED_VERSIONS)) {
+  warning("Versions differ from those used for the report: ",
+          paste(sprintf("%s %s (tested %s)", names(installed), installed, TESTED_VERSIONS)[installed != TESTED_VERSIONS],
+                collapse = "; "))
+}
+
+# Citation files (named in the YAML header). Read from this folder; if missing, downloaded from GitHub first.
+BIB_PATH <- "references.bib"
+CSL_PATH <- "vancouver.csl"
+BIB_URL  <- "https://github.com/MalPatel21/CVD_alchohol_analysis/blob/97b4af002cbf46b6c6a15da1e936020f34749e74/references.bib"
+CSL_URL  <- "https://github.com/MalPatel21/TP53_PIK3CA_Breast_Cancer_Analysis/blob/6f00e85cd8fc76f77bcbc805c181caa3a3cac078/File_setup/vancouver.csl"
+
+github_raw <- function(url) {
+  # A github.com '/blob/' page link is converted to the raw file link that download.file() needs.
+  url <- sub("^https://github\\.com/([^/]+)/([^/]+)/blob/", "https://raw.githubusercontent.com/\\1/\\2/", url)
+  sub("\\?raw=true$", "", url)
+}
+for (f in list(c(BIB_PATH, BIB_URL), c(CSL_PATH, CSL_URL))) {
+  if (!file.exists(f[1])) {
+    if (!nzchar(f[2]) || grepl("PASTE_GITHUB_LINK_HERE", f[2], fixed = TRUE)) {
+      stop("Citation file not found: place ", f[1], " in the same folder as this .Rmd, or set its URL in the setup chunk.")
+    }
+    download.file(github_raw(f[2]), f[1], mode = "wb", quiet = TRUE)
+  }
+}
+```
+
+<!-- # CONFIG -->
+
+```{r config}
+DATA_PATH  <- "framingham_heart_study.csv"   # read from the folder containing this file
+DATA_URL   <- "https://github.com/MalPatel21/CVD_alchohol_analysis/blob/7642e04a5f6d793d6b487e8da792d358fde8f105/framingham_heart_study.csv"       
+OUT_DIR    <- "."                            # folder for the optional exports
+EXPORT_CSV <- FALSE                          # TRUE = also save the report tables (CSV) and figures (PNG) in OUT_DIR
+
+ANALYSIS_PERIOD <- 1     # 1 = baseline exam: the only rows used in the analysis
+
+# Non-smokers (CURSMOKE = 0) have CIGPDAY = 0 by definition in the data dictionary. If CIGPDAY is blank for a
+# non-smoker, TRUE fills it with 0 (a rule, not an imputation). FALSE leaves it blank for MI to handle.
+FILL_CIGPDAY_FOR_NONSMOKERS <- TRUE
+
+# Sex coding in the data (1 = Male, 2 = Female). Labels are for display only;
+# the NAMES ("1", "2") must match the values in the SEX column.
+SEX_LABELS <- c("1" = "Male", "2" = "Female")
+
+# ---------------------------------------------------------------------
+#  A. OUTCOMES AND THEIR EXCLUSION RULES
+#     event   = event indicator (1 = event, 0 = censored)
+#     time    = days from baseline to the event / censoring
+#     exclude = prevalent-disease columns: anyone with a 1 in ANY of them is removed for this outcome
+#               (an event cannot be *incident* if the disease is already there at baseline).
+#     Note PREVCHD includes prevalent angina, so excluding it also removes people with angina only.
+# ---------------------------------------------------------------------
+OUTCOMES <- list(
+  CVD    = list(label = "Total CVD",       event = "CVD",     time = "TIMECVD",  exclude = c("PREVCHD", "PREVSTRK")),
+  CHD    = list(label = "Any CHD",         event = "ANYCHD",  time = "TIMECHD",  exclude = c("PREVCHD")),
+  MI     = list(label = "MI or fatal CHD", event = "MI_FCHD", time = "TIMEMIFC", exclude = c("PREVMI")),
+  STROKE = list(label = "Stroke",          event = "STROKE",  time = "TIMESTRK", exclude = c("PREVSTRK"))
+)
+PRIMARY_OUTCOME <- "CVD"                         # walked through step by step
+OUTCOMES_TO_RUN <- c("CVD", "CHD", "STROKE")     # PRIMARY_OUTCOME must be included; add "MI" if wanted
+
+# ---------------------------------------------------------------------
+#  B. HARD PLAUSIBILITY CUTOFFS    (value outside [low, high] -> NA)
+#     * c(low, high), separately for each sex ("1" = male, "2" = female)
+#     * use NA for "no bound on that side", e.g. c(NA, 400)
+#     * bounds are inclusive: a value equal to low or high is KEPT
+#     * the rationale for each limit is in CUTOFF_RATIONALE (Appendix Table A2)
+# ---------------------------------------------------------------------
+CUTOFFS_PRIMARY <- list(
+  #            Male ("1")          Female ("2")
+  TOTCHOL  = list("1" = c(100, 400), "2" = c(100, 400)),    
+  HEARTRTE = list("1" = c( 30, 150), "2" = c( 30, 150)),    
+  GLUCOSE  = list("1" = c( 45, 370), "2" = c( 45, 370)),    
+  BMI      = list("1" = c( 13,  60), "2" = c( 13,  60))     
+)
+
+# A warning is printed if any cutoff blanks more than this % of a variable's values.
+WARN_PCT <- 2
+
+# Columns removed from the analysis dataset (HDLC / LDLC are measured at the third exam only,
+# so they are 100% missing at baseline; also LDLC = TOTCHOL - HDLC in this dataset).
+DROP_COLS_FOR_ANALYSIS <- c("HDLC", "LDLC")
+
+# ---------------------------------------------------------------------
+#  C. MULTIPLE IMPUTATION
+# ---------------------------------------------------------------------
+M     <- 20      # number of imputed datasets (>= % of incomplete cases)
+MAXIT <- 10      # iterations per imputed dataset
+SEED  <- 123     # makes the imputations reproducible
+
+BOOT_B <- 100    # bootstrap samples PER imputed dataset for the mediation CI (total = BOOT_B x M)
+```
+
+<!-- # Helpers -->
+
+<!-- ## Logging -->
+
+```{r helpers-logging}
+CURRENT_OUTCOME <- PRIMARY_OUTCOME   # which outcome the logs are currently being written for
+
+NAN_LOG <- data.frame(outcome = character(), step = character(), dataset = character(),
+                      column = character(), sex = character(), n_nan = integer(),
+                      stringsAsFactors = FALSE)
+FLOW <- data.frame(outcome = character(), step = character(),
+                   n_removed = integer(), n_remaining = integer(), stringsAsFactors = FALSE)
+# Values changed to something other than NA (e.g. CIGPDAY set to 0 for non-smokers).
+# n_from_na = how many of the changed cells were NA before (needed to reconcile the NA counts in section 8).
+RECODE_LOG <- data.frame(outcome = character(), step = character(), column = character(), sex = character(),
+                         new_value = numeric(), n_recoded = integer(), n_from_na = integer(),
+                         stringsAsFactors = FALSE)
+
+blank_values <- function(frame, mask, col, step, dataset) {
+  # Set frame[[col]] to NA where `mask` is TRUE (only cells that currently hold a value),
+  # log how many were blanked by sex, and return the modified frame.
+  newly <- mask & !is.na(frame[[col]])          # ignore cells already NA (no double counting)
+  newly[is.na(newly)] <- FALSE
+  for (code in names(SEX_LABELS)) {
+    n <- sum(newly & frame$SEX == as.numeric(code), na.rm = TRUE)
+    NAN_LOG <<- rbind(NAN_LOG, data.frame(outcome = CURRENT_OUTCOME, step = step, dataset = dataset,
+                                          column = col, sex = SEX_LABELS[[code]], n_nan = n,
+                                          stringsAsFactors = FALSE))
+  }
+  frame[[col]][newly] <- NA
+  frame
+}
+
+recode_values <- function(frame, mask, col, new_value, step) {
+  # Set frame[[col]] to `new_value` where `mask` is TRUE (cells already equal to new_value are skipped),
+  # log how many were changed by sex (and how many of those were NA before), and return the modified frame.
+  mask[is.na(mask)] <- FALSE
+  old     <- frame[[col]]
+  changed <- mask & (is.na(old) | old != new_value)
+  changed[is.na(changed)] <- FALSE
+  for (code in names(SEX_LABELS)) {
+    s <- changed & frame$SEX == as.numeric(code)
+    s[is.na(s)] <- FALSE
+    RECODE_LOG <<- rbind(RECODE_LOG, data.frame(outcome = CURRENT_OUTCOME, step = step, column = col,
+                                                sex = SEX_LABELS[[code]], new_value = new_value,
+                                                n_recoded = sum(s), n_from_na = sum(s & is.na(old)),
+                                                stringsAsFactors = FALSE))
+  }
+  frame[[col]][changed] <- new_value
+  frame
+}
+
+wide_log <- function(log, value_col, by = c("step", "column")) {
+  # Turn a long log (one row per sex) into one row per `by` group with a column per sex and a Total.
+  # Rows with a Total of 0 are dropped so the table only shows changes that actually happened.
+  if (nrow(log) == 0) return(data.frame())
+  long <- aggregate(reformulate(c(by, "sex"), response = value_col), data = log, FUN = sum)
+  w    <- reshape(long, idvar = by, timevar = "sex", direction = "wide")
+  names(w) <- sub(paste0("^", value_col, "\\."), "", names(w))
+  w$Total  <- rowSums(w[, intersect(unname(SEX_LABELS), names(w)), drop = FALSE], na.rm = TRUE)
+  w <- w[do.call(order, unname(as.list(w[by]))), , drop = FALSE]
+  rownames(w) <- NULL
+  w[w$Total > 0, , drop = FALSE]
+}
+
+log_flow <- function(outcome, step, n_removed, n_remaining) {
+  FLOW <<- rbind(FLOW, data.frame(outcome = outcome, step = step, n_removed = n_removed,
+                                  n_remaining = n_remaining, stringsAsFactors = FALSE))
+}
+
+show_step <- function(step) {
+  # Table of values turned into NA at one step for the current outcome (rows = column, columns = sex).
+  log_step <- NAN_LOG[NAN_LOG$step == step & NAN_LOG$outcome == CURRENT_OUTCOME, ]
+  if (nrow(log_step) == 0) { cat("[", step, "] nothing logged\n"); return(invisible(NULL)) }
+  t <- as.data.frame.matrix(xtabs(n_nan ~ column + sex, data = log_step))
+  t$Total <- rowSums(t)
+  cat(sprintf("[%s]  values turned into NA: %d\n", step, sum(t$Total)))
+  print(t)
+}
+```
+
+<!-- ## Small utilities -->
+
+```{r helpers-utils}
+# Most frequent observed value (NA if there are none).
+get_mode <- function(x) {
+  x <- x[!is.na(x)]
+  if (!length(x)) return(NA)
+  ux <- unique(x)
+  ux[which.max(tabulate(match(x, ux)))]
+}
+
+# min / max that return NA (not Inf plus a warning) for an all-NA column.
+safe_min <- function(x) if (all(is.na(x))) NA else min(x, na.rm = TRUE)
+safe_max <- function(x) if (all(is.na(x))) NA else max(x, na.rm = TRUE)
+
+# describe(): a quick numeric summary of every column.
+describe <- function(d) {
+  num <- d[sapply(d, is.numeric)]
+  data.frame(n      = sapply(num, function(x) sum(!is.na(x))),
+             mean   = sapply(num, mean, na.rm = TRUE),
+             sd     = sapply(num, sd, na.rm = TRUE),
+             min    = sapply(num, safe_min),
+             median = sapply(num, median, na.rm = TRUE),
+             max    = sapply(num, safe_max))
+}
+```
+
+<!-- # 1. Load data and restrict to baseline -->
+
+```{r load}
+# Use the local CSV; if it is missing, download the backup copy into this folder first.
+if (!file.exists(DATA_PATH)) {
+  if (!nzchar(DATA_URL) || grepl("PASTE_GITHUB_LINK_HERE", DATA_URL, fixed = TRUE)) {
+    stop("Data not found: place ", DATA_PATH, " in the same folder as this .Rmd, or set DATA_URL in the config chunk.")
+  }
+  # A github.com '/blob/' page link is converted to the raw file link that download.file() needs.
+  raw_url <- sub("^https://github\\.com/([^/]+)/([^/]+)/blob/", "https://raw.githubusercontent.com/\\1/\\2/", DATA_URL)
+  raw_url <- sub("\\?raw=true$", "", raw_url)
+  message("Local data not found; downloading from ", raw_url)
+  download.file(raw_url, DATA_PATH, mode = "wb", quiet = TRUE)
+}
+
+# Load the full file (all exams). df_all is never modified: it is the untouched reference.
+df_all <- read.csv(DATA_PATH)
+
+# Every variable in the data dictionary must be present (catches a wrong or truncated file).
+EXPECTED_COLS <- c("RANDID", "SEX", "AGE", "TOTCHOL", "SYSBP", "DIABP", "CURSMOKE", "CIGPDAY", "BMI", "DIABETES",
+                   "BPMEDS", "HEARTRTE", "GLUCOSE", "educ", "PREVCHD", "PREVAP", "PREVMI", "PREVSTRK", "PREVHYP",
+                   "TIME", "PERIOD", "HDLC", "LDLC", "CVD", "TIMECVD", "ANYCHD", "TIMECHD", "HOSPMI", "TIMEMI",
+                   "MI_FCHD", "TIMEMIFC", "ANGINA", "TIMEAP", "STROKE", "TIMESTRK", "HYPERTEN", "TIMEHYP",
+                   "DEATH", "TIMEDTH", "ALC_DPW")
+missing_cols_data <- setdiff(EXPECTED_COLS, names(df_all))
+if (length(missing_cols_data) > 0) stop("Data file is missing columns: ", paste(missing_cols_data, collapse = ", "))
+cat("Data:", DATA_PATH, "| MD5 checksum:", unname(tools::md5sum(DATA_PATH)), "\n")
+
+cat("ALL EXAMS -> rows:", nrow(df_all), "| unique participants:", length(unique(df_all$RANDID)), "\n")
+cat("Exams per participant:\n")
+print(table(table(df_all$RANDID)))
+
+# Time between consecutive exams (TIME = days since baseline), for describing the cohort.
+all_sorted <- df_all[order(df_all$RANDID, df_all$PERIOD), ]
+gap_years  <- unlist(tapply(all_sorted$TIME, all_sorted$RANDID, function(t) c(NA, diff(t)))) / 365.25
+cat("\nYears between consecutive exams:\n")
+print(round(summary(gap_years[!is.na(gap_years)]), 2))   # first exam per person has no gap, so it is excluded
+```
+
+```{r baseline}
+# Restrict to the analysis exam (baseline).
+df_base <- df_all[df_all$PERIOD == ANALYSIS_PERIOD, ]
+
+cat("Baseline rows:", nrow(df_base), "| unique participants:", length(unique(df_base$RANDID)), "\n")
+# Must be exactly one row per person; if not, someone is duplicated or has no baseline row.
+stopifnot(!anyDuplicated(df_base$RANDID))
+stopifnot(!anyNA(df_base$SEX))   # every log is split by sex, so a missing SEX would make the counts not add up
+if (length(unique(df_base$RANDID)) != length(unique(df_all$RANDID))) {
+  cat("WARNING: some participants have no baseline row and are excluded\n")
+}
+
+# The outcome definitions in CONFIG must match real columns.
+stopifnot(PRIMARY_OUTCOME %in% OUTCOMES_TO_RUN, all(OUTCOMES_TO_RUN %in% names(OUTCOMES)))
+needed <- unique(unlist(lapply(OUTCOMES[OUTCOMES_TO_RUN], function(o) c(o$event, o$time, o$exclude))))
+stopifnot(all(needed %in% names(df_base)))
+```
+
+<!-- # 2. Exclude prevalent disease (primary outcome) -->
+
+```{r exclusion-function}
+exclude_prevalent <- function(d, outcome) {
+  # Remove prevalent cases for `outcome`, then anyone with follow-up time <= 0. Logs each removal in FLOW.
+  o <- OUTCOMES[[outcome]]
+  for (v in o$exclude) {
+    stopifnot(!anyNA(d[[v]]))                       # the prevalent-disease flags must be complete
+    keep <- d[[v]] == 0
+    log_flow(outcome, paste0("Excluded: prevalent disease (", v, " = 1)"), sum(!keep), sum(keep))
+    cat(sprintf("[%s] ROWS DROPPED: %d with %s = 1  ->  %d remain\n", outcome, sum(!keep), v, sum(keep)))
+    d <- d[keep, ]
+  }
+  stopifnot(!anyNA(d[[o$event]]), !anyNA(d[[o$time]]))   # event and time must be complete
+  bad_time <- d[[o$time]] <= 0
+  log_flow(outcome, "Excluded: follow-up time <= 0", sum(bad_time), sum(!bad_time))
+  cat(sprintf("[%s] ROWS DROPPED: %d with follow-up time <= 0  ->  %d remain\n", outcome, sum(bad_time), sum(!bad_time)))
+  d[!bad_time, ]
+}
+```
+
+```{r exclusion}
+CURRENT_OUTCOME <- PRIMARY_OUTCOME
+log_flow(PRIMARY_OUTCOME, "Baseline participants", 0, nrow(df_base))
+
+df_cohort <- exclude_prevalent(df_base, PRIMARY_OUTCOME)   # the analysis cohort for the primary outcome
+
+ev <- OUTCOMES[[PRIMARY_OUTCOME]]$event
+cat(sprintf("%s: %d participants and %d events (%.1f%%) remain after the exclusions\n",
+            OUTCOMES[[PRIMARY_OUTCOME]]$label, nrow(df_cohort), sum(df_cohort[[ev]]), mean(df_cohort[[ev]]) * 100))
+knitr::kable(FLOW[FLOW$outcome == PRIMARY_OUTCOME, c("step", "n_removed", "n_remaining")], row.names = FALSE)
+```
+
+<!-- # 3. Raw missingness and distributions -->
+
+```{r overview}
+# Basic look at the analysis cohort: column types and summary statistics.
+cat("Shape:", nrow(df_cohort), "rows x", ncol(df_cohort), "columns\n")
+str(df_cohort, give.attr = FALSE, list.len = ncol(df_cohort))
+knitr::kable(round(describe(df_cohort), 2))
+```
+
+```{r missing-summary}
+# Which columns have missing values, how many, and their centre. (HDLC / LDLC are fully missing at baseline.)
+missing_cols <- names(df_cohort)[sapply(df_cohort, anyNA)]
+
+summary_tbl <- data.frame(
+  Missing_Count = sapply(df_cohort[missing_cols], function(x) sum(is.na(x))),
+  Missing_Pct   = sapply(df_cohort[missing_cols], function(x) round(mean(is.na(x)) * 100, 2)),
+  Mean          = sapply(df_cohort[missing_cols], function(x) round(mean(x, na.rm = TRUE), 2)),
+  Median        = sapply(df_cohort[missing_cols], function(x) round(median(x, na.rm = TRUE), 2)),
+  Mode          = sapply(df_cohort[missing_cols], get_mode)
+)
+knitr::kable(summary_tbl)
+```
+
+```{r missing-by-sex, results='asis'}
+# The same summary split by sex.
+for (code in names(SEX_LABELS)) {
+  sub <- df_cohort[df_cohort$SEX == as.numeric(code), ]
+  tbl <- data.frame(
+    Missing_Count = sapply(sub[missing_cols], function(x) sum(is.na(x))),
+    Missing_Pct   = sapply(sub[missing_cols], function(x) round(mean(is.na(x)) * 100, 2)),
+    Mean          = sapply(sub[missing_cols], function(x) round(mean(x, na.rm = TRUE), 2)),
+    Median        = sapply(sub[missing_cols], function(x) round(median(x, na.rm = TRUE), 2))
+  )
+  cat("\n\n**", SEX_LABELS[[code]], "** (n rows = ", nrow(sub), ")\n\n", sep = "")
+  print(knitr::kable(tbl))
+}
+```
+
+```{r distributions}
+# Distributions of the columns that have missing values, overlaid by sex.
+plot_df <- df_cohort
+plot_df$Sex <- factor(plot_df$SEX, levels = as.numeric(names(SEX_LABELS)), labels = unname(SEX_LABELS))
+
+for (col in missing_cols) {
+  if (all(is.na(df_cohort[[col]]))) {          # e.g. HDLC / LDLC: nothing to plot at baseline
+    cat("Skipping", col, ": no observed values at baseline\n")
+    next
+  }
+  p <- ggplot(plot_df[!is.na(plot_df[[col]]), ], aes(x = .data[[col]], fill = Sex)) +
+    geom_histogram(bins = 50, alpha = 0.55, position = "identity") +
+    labs(title = paste("Distribution of", col, "(non-missing values) by sex"),
+         x = col, y = "Frequency") +
+    theme_minimal()
+  print(p)
+}
+```
+
+<!-- # 4. Structural checks -->
+
+```{r structure}
+# df = the cohort sorted by participant (a stable order makes later comparisons easy).
+df <- df_cohort[order(df_cohort$RANDID), ]
+rownames(df) <- NULL
+
+cat("Rows:", nrow(df), "| Unique participants:", length(unique(df$RANDID)), "\n")
+cat("Duplicated RANDID:", sum(duplicated(df$RANDID)), "(must be 0)\n")
+cat("Missing SEX:", sum(is.na(df$SEX)), "| SEX values found:", sort(unique(df$SEX)), "\n")
+stopifnot(all(df$SEX[!is.na(df$SEX)] %in% as.numeric(names(SEX_LABELS))))   # SEX must be listed in SEX_LABELS
+
+# Exposure check (not modified here). Alcohol must be complete: it is the key variable.
+cat("\nALC_DPW missing:", sum(is.na(df$ALC_DPW)),
+    "| min:", min(df$ALC_DPW, na.rm = TRUE), "| max:", max(df$ALC_DPW, na.rm = TRUE), "\n")
+```
+
+<!-- # 5. Logical-consistency checks and the CIGPDAY rule -->
+
+```{r cleaning-functions}
+STEP_LOGIC   <- "logic checks"
+STEP_CIGPDAY <- "CIGPDAY rule"
+
+apply_logic_checks <- function(d, outcome, verbose = TRUE) {
+  # Fix logically impossible values WITHOUT dropping anyone (each participant's other data are still valid):
+  #   1. SYSBP <= DIABP           -> SYSBP and DIABP both set to NA (we cannot tell which reading is wrong); MI imputes them
+  #   2. CURSMOKE = 1, CIGPDAY = 0 -> CIGPDAY set to NA (a current smoker must smoke > 0); imputed among smokers (pmm_smokers)
+  #   3. CURSMOKE = 0, CIGPDAY > 0 -> CIGPDAY set to 0 (smoking status taken as correct; CIGPDAY is 0 for non-smokers by definition)
+  # All three masks are computed BEFORE anything is changed, and every change is logged (NAN_LOG / RECODE_LOG).
+  bp_bad   <- !is.na(d$SYSBP) & !is.na(d$DIABP) & d$SYSBP <= d$DIABP
+  smk_zero <- !is.na(d$CURSMOKE) & !is.na(d$CIGPDAY) & d$CURSMOKE == 1 & d$CIGPDAY == 0
+  non_cigs <- !is.na(d$CURSMOKE) & !is.na(d$CIGPDAY) & d$CURSMOKE == 0 & d$CIGPDAY > 0
+
+  if (verbose) {
+    checks <- list("SYSBP <= DIABP"               = bp_bad,
+                   "CURSMOKE = 1 but CIGPDAY = 0" = smk_zero,
+                   "CURSMOKE = 0 but CIGPDAY > 0" = non_cigs)
+    check_tbl <- data.frame(check = names(checks), row.names = NULL)
+    for (code in names(SEX_LABELS)) {
+      check_tbl[[SEX_LABELS[[code]]]] <- unname(sapply(checks, function(m) sum(m & d$SEX == as.numeric(code))))
+    }
+    check_tbl$Total <- unname(sapply(checks, sum))
+    print(check_tbl, row.names = FALSE)
+    any_bad <- bp_bad | smk_zero | non_cigs
+    if (any(any_bad)) {
+      cat("\nParticipants failing a check (values BEFORE fixing):\n")
+      print(d[any_bad, c("RANDID", "SEX", "SYSBP", "DIABP", "CURSMOKE", "CIGPDAY")], row.names = FALSE)
+    }
+  }
+
+  d <- blank_values(d, bp_bad,   "SYSBP",   STEP_LOGIC, "primary")
+  d <- blank_values(d, bp_bad,   "DIABP",   STEP_LOGIC, "primary")
+  d <- blank_values(d, smk_zero, "CIGPDAY", STEP_LOGIC, "primary")
+  d <- recode_values(d, non_cigs, "CIGPDAY", 0, STEP_LOGIC)
+
+  cat(sprintf("\n[%s | %s] ROWS DROPPED: 0  (%d rows remain)\n", outcome, STEP_LOGIC, nrow(d)))
+  cat(sprintf("  SYSBP <= DIABP:             %d participants -> %d values set to NA (SYSBP and DIABP)\n",
+              sum(bp_bad), 2 * sum(bp_bad)))
+  cat(sprintf("  CURSMOKE = 1, CIGPDAY = 0:  %d CIGPDAY values set to NA\n", sum(smk_zero)))
+  cat(sprintf("  CURSMOKE = 0, CIGPDAY > 0:  %d CIGPDAY values recoded to 0\n", sum(non_cigs)))
+  log_flow(outcome, "Logic checks (values set to NA / recoded; no rows dropped)", 0, nrow(d))
+  d
+}
+
+apply_cigpday_rule <- function(d, outcome, verbose = TRUE) {
+  # CIGPDAY is 0 for non-smokers by definition, so a blank CIGPDAY in a NON-smoker is really a 0
+  # (a deterministic fix, not an imputation). A blank in a current SMOKER is a genuine unknown for MI.
+  if (verbose) {
+    print(addmargins(table(CURSMOKE = d$CURSMOKE, CIGPDAY_missing = is.na(d$CIGPDAY))))
+    cat("\nCIGPDAY by smoking status:\n")
+    print(do.call(rbind, lapply(split(d$CIGPDAY, d$CURSMOKE), function(x)
+      c(count = sum(!is.na(x)), mean = mean(x, na.rm = TRUE), median = median(x, na.rm = TRUE),
+        min = safe_min(x), max = safe_max(x)))))
+  }
+  idx <- !is.na(d$CURSMOKE) & d$CURSMOKE == 0 & is.na(d$CIGPDAY)
+  if (FILL_CIGPDAY_FOR_NONSMOKERS) {
+    d <- recode_values(d, idx, "CIGPDAY", 0, STEP_CIGPDAY)
+    cat(sprintf("\n[%s | %s] ROWS DROPPED: 0  |  %d blank CIGPDAY values in non-smokers filled with 0\n",
+                outcome, STEP_CIGPDAY, sum(idx)))
+  } else {
+    cat(sprintf("\n[%s | %s] ROWS DROPPED: 0  |  FILL_CIGPDAY_FOR_NONSMOKERS is FALSE: %d non-smoker blanks left for MI\n",
+                outcome, STEP_CIGPDAY, sum(idx)))
+  }
+  d
+}
+```
+
+```{r logic}
+# No rows are dropped here: impossible values are set to NA (or CIGPDAY to 0 for non-smokers). Counts are printed.
+df_logic <- apply_logic_checks(df, PRIMARY_OUTCOME)
+```
+
+```{r cigpday}
+# df_clean = the cohort after the logic checks (and the CIGPDAY rule). Raw values otherwise untouched.
+df_clean <- apply_cigpday_rule(df_logic, PRIMARY_OUTCOME)
+```
+
+```{r flow-so-far}
+# Participant flow for the primary outcome so far.
+knitr::kable(FLOW[FLOW$outcome == PRIMARY_OUTCOME, c("step", "n_removed", "n_remaining")], row.names = FALSE)
+```
+
+<!-- # 6. Hard plausibility cutoffs (by sex) -->
+
+```{r cutoff-functions}
+outside_mask <- function(frame, col, by_sex) {
+  # TRUE where `col` lies outside that row's sex-specific [low, high]. NA stays FALSE.
+  mask <- rep(FALSE, nrow(frame))
+  for (code in names(by_sex)) {
+    lo <- by_sex[[code]][1]
+    hi <- by_sex[[code]][2]
+    m  <- frame$SEX == as.numeric(code)
+    if (!is.na(lo)) mask <- mask | (m & frame[[col]] < lo)
+    if (!is.na(hi)) mask <- mask | (m & frame[[col]] > hi)
+  }
+  mask[is.na(mask)] <- FALSE
+  mask
+}
+
+apply_cutoffs <- function(frame, cutoffs, step, dataset) {
+  # Return a copy of `frame` with out-of-range values set to NA (sex-specific). Logs the counts.
+  out <- frame
+  for (col in names(cutoffs)) {
+    out <- blank_values(out, outside_mask(out, col, cutoffs[[col]]), col, step, dataset)
+  }
+  out
+}
+
+count_outside <- function(x, lo, hi) {
+  # (number below low, number above high) for one vector.
+  c(below = if (is.na(lo)) 0 else sum(x < lo, na.rm = TRUE),
+    above = if (is.na(hi)) 0 else sum(x > hi, na.rm = TRUE))
+}
+```
+
+```{r cutoff-diagnostic}
+# Diagnostic table: observed range vs each cutoff, per column and sex, BEFORE anything is changed.
+diag_rows <- list()
+for (col in names(CUTOFFS_PRIMARY)) {
+  for (code in names(SEX_LABELS)) {
+    v     <- df_clean[[col]][df_clean$SEX == as.numeric(code)]
+    n_obs <- sum(!is.na(v))
+    p  <- CUTOFFS_PRIMARY[[col]][[code]]
+    cp <- count_outside(v, p[1], p[2])
+    diag_rows[[length(diag_rows) + 1]] <- data.frame(
+      col = col, sex = SEX_LABELS[[code]], n_observed = n_obs,
+      obs_min = safe_min(v), obs_max = safe_max(v),
+      low = p[1], high = p[2],
+      n_below = cp[["below"]], n_above = cp[["above"]],
+      pct_removed = round(sum(cp) / n_obs * 100, 2))
+  }
+}
+diag_tbl <- do.call(rbind, diag_rows)
+knitr::kable(diag_tbl, row.names = FALSE)
+
+# Warn about any cutoff that removes a large share of a variable.
+big <- diag_tbl[diag_tbl$pct_removed > WARN_PCT, c("col", "sex", "pct_removed")]
+if (nrow(big) > 0) {
+  cat("\nWARNING: these cutoffs remove more than", WARN_PCT, "% of a variable's values:\n")
+  print(big, row.names = FALSE)
+}
+```
+
+```{r cutoff-review}
+# Eyeball the rows that the cutoffs would blank.
+for (col in names(CUTOFFS_PRIMARY)) {
+  mask <- outside_mask(df_clean, col, CUTOFFS_PRIMARY[[col]])
+  if (any(mask)) {
+    cat(sprintf("\n--- %s: %d values outside the cutoffs (first 40 shown) ---\n", col, sum(mask)))
+    rows <- df_clean[mask, c("RANDID", "AGE", "SEX", col, "SYSBP", "DIABP", "BPMEDS", "DIABETES", "DEATH")]
+    print(head(rows[order(rows[[col]]), ], 40), row.names = FALSE)
+  }
+}
+```
+
+<!-- # 7. Build the analysis dataset -->
+
+```{r build-functions}
+STEP_PRIMARY <- "primary cutoffs"
+
+build_dataset <- function(d_clean, outcome) {
+  # Apply the cutoffs to a cleaned cohort and drop the unused columns. Returns the analysis dataset.
+  # Out-of-range values are set to NA (no rows dropped); the counts are always printed.
+  CURRENT_OUTCOME <<- outcome
+  df_p <- apply_cutoffs(d_clean, CUTOFFS_PRIMARY, step = STEP_PRIMARY, dataset = "primary")
+  cat(sprintf("\n[%s | %s] ROWS DROPPED: 0  (%d rows remain)\n", outcome, STEP_PRIMARY, nrow(df_p)))
+  show_step(STEP_PRIMARY)
+  df_p[, !(names(df_p) %in% DROP_COLS_FOR_ANALYSIS), drop = FALSE]
+}
+
+make_analysis_data <- function(outcome, verbose = FALSE) {
+  # The whole pipeline for one outcome, from the baseline rows to the analysis dataset:
+  # exclusions -> logic checks -> CIGPDAY rule -> cutoffs. Used for every non-primary outcome, and
+  # (below) to prove it reproduces the step-by-step chunks above.
+  CURRENT_OUTCOME <<- outcome
+  log_flow(outcome, "Baseline participants", 0, nrow(df_base))
+  d <- exclude_prevalent(df_base, outcome)
+  d <- d[order(d$RANDID), ]
+  rownames(d) <- NULL
+  d <- apply_logic_checks(d, outcome, verbose = verbose)
+  d <- apply_cigpday_rule(d, outcome, verbose = verbose)
+  build_dataset(d, outcome)
+}
+```
+
+```{r build}
+df_primary <- build_dataset(df_clean, PRIMARY_OUTCOME)
+
+cat("\ndf_primary:", dim(df_primary), "\n")
+```
+
+```{r build-check}
+# Guard: the one-call pipeline must reproduce exactly what the step-by-step chunks above produced.
+# (The logs are saved and restored so this check does not add duplicate entries.)
+# (Its printed counts repeat the ones above, so they are hidden with capture.output.)
+backup <- list(NAN_LOG, FLOW, RECODE_LOG)
+invisible(capture.output(chk <- make_analysis_data(PRIMARY_OUTCOME)))
+NAN_LOG <- backup[[1]]; FLOW <- backup[[2]]; RECODE_LOG <- backup[[3]]; CURRENT_OUTCOME <- PRIMARY_OUTCOME
+
+stopifnot(isTRUE(all.equal(chk, df_primary, check.attributes = FALSE)))
+cat("Check passed: make_analysis_data() reproduces the step-by-step dataset\n")
+```
+
+```{r pulse-pressure}
+# Pulse pressure (SYSBP - DIABP) is for INSPECTION ONLY. It is not kept as a column because it is an exact
+# function of SYSBP and DIABP (collinear in models). Very narrow or very wide values are worth a look.
+pp   <- df_primary$SYSBP - df_primary$DIABP
+rows <- which(pp < 20 | pp > 100)                       # which() ignores NA
+pp_tbl <- cbind(df_primary[rows, c("RANDID", "SEX", "AGE", "SYSBP", "DIABP")],
+                PULSE_PRESSURE = pp[rows],
+                df_primary[rows, c("BPMEDS", "PREVHYP", "DEATH")])
+print(pp_tbl[order(pp_tbl$PULSE_PRESSURE), ], row.names = FALSE)
+```
+
+<!-- # 8. Missingness after cleaning and NA log reconciliation -->
+
+```{r compare}
+# Missing counts at each stage, for the covariates that matter.
+cols_check <- c("TOTCHOL", "HEARTRTE", "GLUCOSE", "BMI", "SYSBP", "DIABP", "CIGPDAY", "BPMEDS", "educ")
+na_count <- function(d) sapply(d[cols_check], function(x) sum(is.na(x)))
+
+cmp <- data.frame(raw_cohort         = na_count(df_cohort),
+                  after_logic_checks = na_count(df_clean),     # logic checks + CIGPDAY rule
+                  after_cutoffs      = na_count(df_primary))
+cmp$added_NA <- cmp$after_cutoffs - cmp$after_logic_checks
+knitr::kable(cmp)
+```
+
+```{r log}
+# Full record for the primary outcome: rows dropped, values set to NA and values recoded, by step, column and sex.
+log_o <- NAN_LOG[NAN_LOG$outcome == PRIMARY_OUTCOME, ]
+rec_o <- RECODE_LOG[RECODE_LOG$outcome == PRIMARY_OUTCOME, ]
+
+cat("ROWS DROPPED (", OUTCOMES[[PRIMARY_OUTCOME]]$label, "):\n", sep = "")
+print(FLOW[FLOW$outcome == PRIMARY_OUTCOME, c("step", "n_removed", "n_remaining")], row.names = FALSE)
+
+cat("\nVALUES SET TO NA:\n")
+print(wide_log(log_o, "n_nan"), row.names = FALSE)
+
+cat("\nVALUES RECODED TO 0 (CIGPDAY):\n")
+print(wide_log(rec_o, "n_recoded"), row.names = FALSE)
+```
+
+```{r sanity}
+# Sanity check: the logs must reconcile exactly with the real change in NA counts, from the raw cohort to the
+# analysis dataset. Change in NAs = values set to NA - NAs filled in (CIGPDAY 0 for non-smokers).
+stopifnot(nrow(df_primary) == nrow(df_cohort))   # cleaning no longer drops any rows
+for (col in cols_check) {
+  blanked  <- sum(log_o$n_nan[log_o$column == col])
+  filled   <- sum(rec_o$n_from_na[rec_o$column == col])
+  observed <- cmp[col, "after_cutoffs"] - cmp[col, "raw_cohort"]
+  if (blanked - filled != observed) {
+    stop(sprintf("%s: logs say %d NA added and %d filled, but the NA count changed by %d", col, blanked, filled, observed))
+  }
+}
+cat("Sanity checks passed: the logs reconcile with the NA counts\n")
+```
+
+<!-- # 9. Descriptive statistics (primary outcome) -->
+
+<!-- ## Cohort and follow-up -->
+
+```{r desc-cohort}
+ev <- OUTCOMES[[PRIMARY_OUTCOME]]$event   # "CVD"
+tm <- OUTCOMES[[PRIMARY_OUTCOME]]$time    # "TIMECVD"
+
+n_people    <- nrow(df_primary)
+n_events    <- sum(df_primary[[ev]] == 1)
+n_censored  <- sum(df_primary[[ev]] == 0)
+fu_years    <- df_primary[[tm]] / 365.25
+person_yrs  <- sum(fu_years)
+
+cat("Participants:", n_people, "\n")
+cat("CVD events:", n_events, sprintf("(%.1f%%)\n", n_events / n_people * 100))
+cat("Censored:", n_censored, "\n")
+cat("Person-years:", round(person_yrs), "\n")
+cat("Crude rate per 1,000 person-years:", round(n_events / person_yrs * 1000, 1), "\n")
+print(summary(fu_years))
+```
+
+<!-- ## Alcohol consumption -->
+
+```{r desc-alcohol}
+# Alcohol consumption: descriptive statistics
+summary(df_primary$ALC_DPW)
+sd(df_primary$ALC_DPW, na.rm = TRUE)
+sum(df_primary$ALC_DPW == 0, na.rm = TRUE)              # non-drinkers (n)
+mean(df_primary$ALC_DPW == 0, na.rm = TRUE) * 100       # non-drinkers (%)
+sum(is.na(df_primary$ALC_DPW))                          # missing
+
+# Distribution of weekly alcohol consumption
+ggplot(df_primary, aes(x = ALC_DPW)) +
+  geom_histogram(bins = 30, fill = "steelblue", colour = "white") +
+  labs(
+    title = "Distribution of weekly alcohol consumption",
+    x = "Standard drinks per week",
+    y = "Number of participants"
+  ) +
+  theme_minimal()
+
+# The 30 participants with the highest alcohol consumption
+df_primary %>%
+  arrange(desc(ALC_DPW)) %>%
+  select(RANDID, AGE, SEX, ALC_DPW) %>%
+  head(30)
+```
+
+<!-- ## Alcohol consumption groups -->
+
+```{r desc-alcohol-groups}
+df_primary <- df_primary %>%
+  mutate(
+    # Grouping A: 15-drink bands (descriptive only; upper bands are sparse)
+    alcohol_group_15 = cut(
+      ALC_DPW,
+      breaks = c(-Inf, 0, 15, 30, 45, 60, 75, 90, 105, 120, Inf),
+      labels = c("0 (Non-drinkers)", ">0-15", ">15-30", ">30-45", ">45-60",
+                 ">60-75", ">75-90", ">90-105", ">105-120", ">120")
+    ),
+    # Grouping B: broader categories (>60 merged into >30: too few participants above 60)
+    alcohol_group_broad = cut(
+      ALC_DPW,
+      breaks = c(-Inf, 0, 15, 30, Inf),
+      labels = c("Non-drinkers",
+                 "Lower consumption (>0-15)",
+                 "Moderate consumption (>15-30)",
+                 "Higher consumption (>30)")
+    )
+  )
+
+# People, events, % with event, person-years and crude rate per category
+summarise_by_group <- function(data, group_var) {
+  data %>%
+    group_by({{ group_var }}) %>%
+    summarise(
+      Participants   = n(),
+      CVD_events     = sum(.data[[ev]] == 1),
+      CVD_percentage = round(mean(.data[[ev]] == 1) * 100, 1),
+      Person_years   = round(sum(.data[[tm]]) / 365.25),
+      Rate_per_1000py = round(CVD_events / (sum(.data[[tm]]) / 365.25) * 1000, 1),
+      .groups = "drop"
+    )
+}
+
+summarise_by_group(df_primary, alcohol_group_15)
+summarise_by_group(df_primary, alcohol_group_broad)
+```
+
+<!-- ## Baseline characteristics by alcohol group -->
+
+```{r desc-baseline-by-group}
+# Age
+df_primary %>%
+  group_by(alcohol_group_broad) %>%
+  summarise(
+    Participants = n(),
+    Mean_age = round(mean(AGE, na.rm = TRUE), 1),
+    SD_age = round(sd(AGE, na.rm = TRUE), 1),
+    Median_age = round(median(AGE, na.rm = TRUE), 1),
+    .groups = "drop"
+  )
+
+# Sex
+df_primary %>%
+  group_by(alcohol_group_broad) %>%
+  summarise(
+    Participants = n(),
+    Male = sum(SEX == 1, na.rm = TRUE),
+    Female = sum(SEX == 2, na.rm = TRUE),
+    Male_percentage = round(mean(SEX == 1, na.rm = TRUE) * 100, 1),
+    Female_percentage = round(mean(SEX == 2, na.rm = TRUE) * 100, 1),
+    .groups = "drop"
+  )
+
+# Smoking status
+df_primary %>%
+  group_by(alcohol_group_broad) %>%
+  summarise(
+    Participants = n(),
+    Smokers = sum(CURSMOKE == 1, na.rm = TRUE),
+    Non_smokers = sum(CURSMOKE == 0, na.rm = TRUE),
+    Smoker_percentage = round(mean(CURSMOKE == 1, na.rm = TRUE) * 100, 1),
+    Non_smoker_percentage = round(mean(CURSMOKE == 0, na.rm = TRUE) * 100, 1),
+    .groups = "drop"
+  )
+
+# Cigarettes per day among current smokers
+df_primary %>%
+  filter(CURSMOKE == 1) %>%
+  group_by(alcohol_group_broad) %>%
+  summarise(
+    Current_smokers = n(),
+    Mean_CIGPDAY = round(mean(CIGPDAY, na.rm = TRUE), 1),
+    SD_CIGPDAY = round(sd(CIGPDAY, na.rm = TRUE), 1),
+    Median_CIGPDAY = median(CIGPDAY, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# BMI
+df_primary %>%
+  group_by(alcohol_group_broad) %>%
+  summarise(
+    Participants = n(),
+    Mean_BMI = round(mean(BMI, na.rm = TRUE), 1),
+    SD_BMI = round(sd(BMI, na.rm = TRUE), 1),
+    Median_BMI = round(median(BMI, na.rm = TRUE), 1),
+    .groups = "drop"
+  )
+
+# Total cholesterol
+df_primary %>%
+  group_by(alcohol_group_broad) %>%
+  summarise(
+    Participants = n(),
+    Mean_TOTCHOL = round(mean(TOTCHOL, na.rm = TRUE), 1),
+    SD_TOTCHOL = round(sd(TOTCHOL, na.rm = TRUE), 1),
+    Median_TOTCHOL = round(median(TOTCHOL, na.rm = TRUE), 1),
+    .groups = "drop"
+  )
+
+# Glucose
+df_primary %>%
+  group_by(alcohol_group_broad) %>%
+  summarise(
+    Participants = n(),
+    Mean_GLUCOSE = round(mean(GLUCOSE, na.rm = TRUE), 1),
+    SD_GLUCOSE = round(sd(GLUCOSE, na.rm = TRUE), 1),
+    Median_GLUCOSE = round(median(GLUCOSE, na.rm = TRUE), 1),
+    .groups = "drop"
+  )
+
+# Diabetes
+df_primary %>%
+  group_by(alcohol_group_broad) %>%
+  summarise(
+    Participants = n(),
+    Diabetes_cases = sum(DIABETES == 1, na.rm = TRUE),
+    Diabetes_pct = round(mean(DIABETES == 1, na.rm = TRUE) * 100, 1),
+    .groups = "drop"
+  )
+
+# Prevalent hypertension
+df_primary %>%
+  group_by(alcohol_group_broad) %>%
+  summarise(
+    Participants = n(),
+    Hypertension_cases = sum(PREVHYP == 1, na.rm = TRUE),
+    Hypertension_pct = round(mean(PREVHYP == 1, na.rm = TRUE) * 100, 1),
+    .groups = "drop"
+  )
+
+# Blood pressure medication
+df_primary %>%
+  group_by(alcohol_group_broad) %>%
+  summarise(
+    Participants = n(),
+    Taking_BPMEDS = sum(BPMEDS == 1, na.rm = TRUE),
+    BPMEDS_pct = round(mean(BPMEDS == 1, na.rm = TRUE) * 100, 1),
+    .groups = "drop"
+  )
+
+# Heart rate
+df_primary %>%
+  group_by(alcohol_group_broad) %>%
+  summarise(
+    Participants = n(),
+    Mean_HEARTRTE = round(mean(HEARTRTE, na.rm = TRUE), 1),
+    SD_HEARTRTE = round(sd(HEARTRTE, na.rm = TRUE), 1),
+    Median_HEARTRTE = round(median(HEARTRTE, na.rm = TRUE), 1),
+    .groups = "drop"
+  )
+
+# Education
+df_primary %>%
+  group_by(alcohol_group_broad, educ) %>%
+  summarise(
+    Participants = n(),
+    .groups = "drop"
+  ) %>%
+  group_by(alcohol_group_broad) %>%
+  mutate(
+    Percentage = round(Participants / sum(Participants) * 100, 1)
+  ) %>%
+  print(n = Inf)
+```
+
+<!-- # 10. Missing-data diagnostics -->
+
+```{r missing-report}
+missing_report <- function(frame, label, event_col) {
+  # Print how much data complete-case analysis would lose, per-variable missingness and missingness patterns.
+  # Returns the names of the columns with missing values (the covariates MI would impute).
+
+  # Columns with missing values, ignoring the ID and follow-up time variables.
+  exclude   <- c("RANDID", "TIME", "TIMEAP", "TIMEMI", "TIMEMIFC",
+                 "TIMECHD", "TIMESTRK", "TIMECVD", "TIMEDTH", "TIMEHYP")
+  miss_vars <- setdiff(names(frame)[sapply(frame, anyNA)], exclude)
+
+  d <- frame[miss_vars]
+  incomplete <- !complete.cases(d)            # TRUE for anyone with at least one blank
+
+  cat("\n", strrep("=", 50), "\nMISSING-DATA REPORT: ", label, "\n", strrep("=", 50), "\n", sep = "")
+
+  cat("\n--- Overall: what complete-case analysis would cost ---\n")
+  cat("People:", nrow(d), "| Complete cases:", sum(!incomplete),
+      sprintf("| Incomplete: %d (%.1f%%)\n", sum(incomplete), mean(incomplete) * 100))
+  cat("Events (", event_col, "), everyone: ", sum(frame[[event_col]]),
+      " | in complete cases only: ", sum(frame[[event_col]][!incomplete]), "\n", sep = "")
+
+  cat("\n--- Missingness by variable ---\n")
+  by_var <- data.frame(n_missing   = sapply(d, function(x) sum(is.na(x))),
+                       pct_missing = sapply(d, function(x) round(mean(is.na(x)) * 100, 2)))
+  print(by_var[order(-by_var$pct_missing), ])
+
+  # Which variables go missing together (1 = missing). Same idea as md.pattern() in the mice package.
+  cat("\n--- Missingness patterns (1 = missing) ---\n")
+  m     <- 1 * is.na(d)
+  key   <- apply(m, 1, paste, collapse = "")
+  first <- !duplicated(key)
+  pat   <- as.data.frame(m[first, , drop = FALSE])
+  pat$n_people       <- as.integer(table(key)[key[first]])
+  pat$n_vars_missing <- rowSums(m[first, , drop = FALSE])
+  pat$pct            <- round(pat$n_people / nrow(d) * 100, 1)
+  pat <- pat[order(-pat$n_people), ]
+  rownames(pat) <- NULL
+  print(pat)
+
+  invisible(miss_vars)
+}
+
+ev <- OUTCOMES[[PRIMARY_OUTCOME]]$event
+tm <- OUTCOMES[[PRIMARY_OUTCOME]]$time
+
+covs <- missing_report(df_primary, "PRIMARY", ev)     # `covs` = covariates with missing values (used below)
+
+# Exposure and outcome should be complete, so MI only has to impute covariates.
+cat("\n--- Exposure and outcome missingness (all should be 0) ---\n")
+print(colSums(is.na(df_primary[, c("ALC_DPW", ev, tm)])))
+```
+
+```{r mar-checks}
+# Does missingness depend on observed variables? (supports MAR, rules out MCAR)
+d <- df_primary
+d$EVENT  <- d[[ev]]                                                   # the primary outcome's event indicator
+d$female <- ifelse(d$SEX == 2, 1, ifelse(d$SEX == 1, 0, NA))          # 0/1 indicator, NA stays NA
+d$incomplete <- as.integer(!complete.cases(d[covs]))                  # 1 = at least one blank
+
+# 1) Do complete and incomplete participants differ on the exposure, outcome and basics?
+comparison_vars <- c("EVENT", "ALC_DPW", "AGE", "female", "SYSBP", "DIABETES", "CURSMOKE")
+cat("Mean of each variable, complete (0) vs incomplete (1) participants:\n")
+print(round(do.call(rbind, lapply(split(d[comparison_vars], d$incomplete), colMeans, na.rm = TRUE)), 3))
+
+# 2) Which observed variables predict missingness? One logistic regression per variable.
+candidate_predictors <- c("AGE", "female", "ALC_DPW", "EVENT", "SYSBP", "CURSMOKE", "DIABETES", "PREVHYP")
+# Keep only predictors with no blanks (so no participants are silently lost) that actually vary
+# (a constant column makes the model unsolvable).
+predictors <- candidate_predictors[sapply(candidate_predictors, function(v) !anyNA(d[[v]]) && length(unique(d[[v]])) > 1)]
+cat("\nPredictors used:", predictors, "\n")
+
+for (v in covs) {
+  n_miss <- sum(is.na(d[[v]]))
+  cat(sprintf("\n--- Missingness in %s: %d missing ---\n", v, n_miss))
+  if (n_miss < 20) {                          # too few events for a stable logistic regression
+    cat("Too few missing values for a meaningful logistic regression.\n")
+    next
+  }
+  d$miss <- as.integer(is.na(d[[v]]))
+  fit <- tryCatch(glm(reformulate(predictors, response = "miss"), data = d, family = binomial),
+                  error = function(e) NULL)
+  if (is.null(fit)) { cat("Model could not be fitted; try fewer predictors for this variable.\n"); next }
+  if (!fit$converged) cat("WARNING: model did not converge (separation?): treat these estimates as unreliable\n")
+  cf <- summary(fit)$coefficients
+  cat("Participants in model:", nobs(fit), "\n")
+  print(round(data.frame(Estimate = cf[, "Estimate"], OR = exp(cf[, "Estimate"]), p = cf[, "Pr(>|z|)"]), 3))
+}
+```
+
+<!-- # 11. Multiple imputation -->
+
+<!-- ## Setup -->
+
+```{r mi-setup}
+# Variables that enter the imputation model (EVENT / NA_EVENT / FUTIME are created per outcome in prep_for_mice).
+# HEARTRTE is not used in any analysis model, so it is not imputed.
+MI_VARS <- c(
+  # variables that may have missing values (imputed)
+  "TOTCHOL", "GLUCOSE", "BMI", "BPMEDS", "educ", "CIGPDAY", "SYSBP", "DIABP",
+  # complete baseline variables used as predictors (constant ones are dropped automatically)
+  "ALC_DPW", "AGE", "SEX", "CURSMOKE", "DIABETES", "PREVCHD", "PREVSTRK", "PREVHYP",
+  # outcome information: event indicator + Nelson-Aalen cumulative hazard
+  "EVENT", "NA_EVENT",
+  # kept so the Cox model can be fitted on each completed dataset (NOT used as a predictor)
+  "FUTIME"
+)
+
+prep_for_mice <- function(d, outcome) {
+  # Copy the outcome's event and time into the generic EVENT / FUTIME, set variable types
+  # (mice picks each method from the type) and add the Nelson-Aalen term.
+  o <- OUTCOMES[[outcome]]
+  d$EVENT  <- d[[o$event]]
+  d$FUTIME <- d[[o$time]]
+  d$SEX    <- factor(d$SEX)                                    # categorical
+  d$BPMEDS <- factor(d$BPMEDS, levels = c(0, 1))               # binary  -> logreg
+  d$educ   <- factor(d$educ, levels = 1:4, ordered = TRUE)     # ordinal -> polr
+  # CURSMOKE stays numeric 0/1: the custom CIGPDAY method below reads that column.
+  stopifnot(!anyNA(d$FUTIME), !anyNA(d$EVENT))
+  d$NA_EVENT <- nelsonaalen(d, FUTIME, EVENT)   # cumulative hazard at each person's follow-up time (not the raw time)
+  d
+}
+
+# Custom method: PMM for CIGPDAY among current smokers only. Non-smokers are always 0, so using them as
+# donors would drag smokers' imputed values towards 0.
+mice.impute.pmm_smokers <- function(y, ry, x, wy = NULL, ...) {
+  if (is.null(wy)) wy <- !ry
+  smokers <- x[, "CURSMOKE"] == 1
+  target_positions <- which(smokers[wy])          # positions (within the values to impute) that are smokers
+  result <- rep(0, sum(wy))                       # anyone not a smoker gets 0
+  if (length(target_positions) > 0) {
+    if (sum(ry & smokers) < 5) stop("Not enough observed smokers to impute CIGPDAY.")
+    x_smokers <- x[smokers, colnames(x) != "CURSMOKE", drop = FALSE]   # CURSMOKE is constant among smokers
+    result[target_positions] <- mice.impute.pmm(y[smokers], ry[smokers], x_smokers, wy = wy[smokers], ...)
+  }
+  result
+}
+# mice looks the method up by name, so make sure it is visible from the global environment.
+assign("mice.impute.pmm_smokers", mice.impute.pmm_smokers, envir = globalenv())
+```
+
+```{r mi-function}
+run_imputation <- function(d_in, label, outcome) {
+  # Impute one analysis dataset SEPARATELY within each sex, so every relationship in the imputation model
+  # can differ between men and women (needed for the alcohol x sex effect-modification analysis).
+  # The sex-specific imputations are stacked with rbind() into one mids object; the per-sex objects are
+  # kept in attr(imp, "by_sex") for the convergence plots.
+  cat("\n", strrep("=", 60), "\nIMPUTATION: ", label, "\n", strrep("=", 60), "\n", sep = "")
+
+  d       <- prep_for_mice(d_in, outcome)
+  imp_dat <- d[, MI_VARS]
+
+  # Drop columns that do not vary in this cohort (e.g. PREVCHD after excluding everyone with prevalent CHD).
+  # Checked on the whole cohort so both sexes keep the same columns. SEX is always kept.
+  const <- names(imp_dat)[sapply(imp_dat, function(x) length(unique(x[!is.na(x)])) <= 1)]
+  const <- setdiff(const, "SEX")
+  if (length(const) > 0) {
+    cat("Dropped from the imputation model (constant in this cohort):", paste(const, collapse = ", "), "\n")
+    imp_dat <- imp_dat[, setdiff(names(imp_dat), const)]
+  }
+
+  has_na <- colSums(is.na(imp_dat))
+  cat("Missing values before imputation:\n")
+  print(has_na[has_na > 0])
+
+  # Methods: "" means do not impute (complete variables).
+  meth <- make.method(imp_dat)
+  meth[] <- ""
+  meth[c("GLUCOSE", "TOTCHOL", "BMI")] <- "pmm"
+  meth["BPMEDS"]  <- "logreg"
+  meth["educ"]    <- "polr"
+  meth["CIGPDAY"] <- "pmm_smokers"
+  for (v in c("SYSBP", "DIABP")) if (anyNA(imp_dat[[v]])) meth[v] <- "pmm"
+
+  # Guard: every variable with missing values must have a method, otherwise it would stay incomplete.
+  uncovered <- setdiff(names(has_na)[has_na > 0], names(meth)[meth != ""])
+  if (length(uncovered) > 0) stop("No imputation method set for: ", paste(uncovered, collapse = ", "))
+
+  # Predictor matrix: rows = variable being imputed, columns = its predictors.
+  pred <- make.predictorMatrix(imp_dat)
+  pred[, "FUTIME"] <- 0       # raw follow-up time is never a predictor (Nelson-Aalen replaces it)
+  pred[, "SEX"]    <- 0       # constant within each sex-specific imputation
+
+  cat("\nMethods used:\n")
+  print(meth[meth != ""])
+
+  # Impute each sex separately (different seed per sex, still reproducible).
+  imps <- list()
+  for (code in names(SEX_LABELS)) {
+    sub <- imp_dat[imp_dat$SEX == code, ]
+    cat("\n--- ", SEX_LABELS[[code]], ": n = ", nrow(sub), " ---\n", sep = "")
+    imps[[code]] <- mice(sub, m = M, maxit = MAXIT, method = meth, predictorMatrix = pred,
+                         seed = SEED + as.integer(code), printFlag = FALSE)
+    cat("Logged events (NULL = none; SEX listed as 'constant' is expected):\n")
+    print(imps[[code]]$loggedEvents)
+  }
+
+  imp <- Reduce(function(a, b) rbind(a, b), imps)   # one mids object with both sexes
+  attr(imp, "by_sex") <- imps
+  cat("\nNumber of values imputed per variable (both sexes):\n")
+  print(imp$nmis[imp$nmis > 0])
+
+  imp
+}
+
+check_imputation <- function(imp, label) {
+  # Hard checks on the completed datasets: the script stops if any fails.
+  comp <- complete(imp, "long")                       # all M completed datasets stacked
+  imputed_vars <- names(imp$method)[imp$method != ""]
+  stopifnot(!anyNA(comp[, imputed_vars, drop = FALSE]))              # nothing left missing
+  stopifnot(all(comp$CIGPDAY[comp$CURSMOKE == 0] == 0))              # non-smokers stay 0
+  cig <- unlist(imp$imp$CIGPDAY)
+  if (length(cig) > 0) stopifnot(all(cig > 0))                       # imputed smokers' values are positive
+  cat(label, ": checks passed (no NA left, non-smokers stay 0, imputed CIGPDAY > 0)\n", sep = "")
+  if (length(cig) > 0) { cat("Imputed CIGPDAY summary:\n"); print(summary(cig)) }
+}
+```
+
+<!-- ## 11a. Primary outcome -->
+
+```{r mi-primary}
+imp_primary <- run_imputation(df_primary, "PRIMARY", PRIMARY_OUTCOME)
+check_imputation(imp_primary, "PRIMARY")
+```
+
+```{r mi-primary-diagnostics, fig.height=8}
+# Convergence (one set of plots per sex): the lines for each imputed dataset should mix, with no trend.
+for (code in names(SEX_LABELS)) {
+  cat("\nConvergence:", SEX_LABELS[[code]], "\n")
+  print(plot(attr(imp_primary, "by_sex")[[code]]))
+}
+```
+
+```{r mi-primary-density}
+# Imputed (red) vs observed (blue) distributions. Nothing impossible should appear.
+densityplot(imp_primary, ~ GLUCOSE + TOTCHOL + BMI)
+```
+
+<!-- ## 11b. Other outcomes (subtypes) -->
+
+```{r mi-other-outcomes}
+# Same pipeline per outcome, each with its own cohort (own prevalent-disease exclusion).
+other_outcomes <- setdiff(OUTCOMES_TO_RUN, PRIMARY_OUTCOME)
+other_results  <- list()
+
+for (oc in other_outcomes) {
+  cat("\n", strrep("#", 60), "\nOUTCOME: ", OUTCOMES[[oc]]$label, "\n", strrep("#", 60), "\n", sep = "")
+  dat_o <- make_analysis_data(oc)
+  imp_o <- run_imputation(dat_o, oc, oc)
+  check_imputation(imp_o, oc)
+  other_results[[oc]] <- list(data = dat_o, imp = imp_o)
+}
+CURRENT_OUTCOME <- PRIMARY_OUTCOME
+if (length(other_outcomes) == 0) cat("No other outcomes selected in OUTCOMES_TO_RUN.\n")
+```
+
+```{r mi-other-diagnostics, fig.height=8}
+# Convergence plots for each other outcome.
+for (oc in other_outcomes) {
+  for (code in names(SEX_LABELS)) {
+    cat("\nConvergence:", OUTCOMES[[oc]]$label, "-", SEX_LABELS[[code]], "\n")
+    print(plot(attr(other_results[[oc]]$imp, "by_sex")[[code]]))
+  }
+}
+```
+
+<!-- # 12. Participant flow (all outcomes) -->
+
+```{r flow-all}
+# How many people each step removed, per outcome. The last row of each outcome is its analysis cohort.
+flow_tbl <- FLOW[FLOW$outcome %in% OUTCOMES_TO_RUN, ]
+flow_tbl$outcome <- sapply(flow_tbl$outcome, function(o) OUTCOMES[[o]]$label)
+knitr::kable(flow_tbl, row.names = FALSE, caption = "Participant flow by outcome")
+```
+
+```{r report-counts, results='asis'}
+# Counts for the report, every outcome: values set to NA and values recoded, by cleaning step, column and sex.
+# (Rows dropped are in the participant-flow table above.)
+label_outcomes <- function(t) { if (nrow(t) > 0) t$outcome <- sapply(t$outcome, function(o) OUTCOMES[[o]]$label); t }
+
+na_tbl  <- label_outcomes(wide_log(NAN_LOG[NAN_LOG$outcome %in% OUTCOMES_TO_RUN, ], "n_nan",
+                                   by = c("outcome", "step", "column")))
+rec_tbl <- label_outcomes(wide_log(RECODE_LOG[RECODE_LOG$outcome %in% OUTCOMES_TO_RUN, ], "n_recoded",
+                                   by = c("outcome", "step", "column")))
+
+print(knitr::kable(na_tbl, row.names = FALSE, caption = "Values set to NA during cleaning, by outcome cohort"))
+cat("\n\n")
+print(knitr::kable(rec_tbl, row.names = FALSE, caption = "Values recoded to 0 during cleaning (CIGPDAY), by outcome cohort"))
+```
+
+<!-- # 13. Cox models -->
+
+<!-- ## Model formulas -->
+
+```{r cox-formulas}
+# EVENT and FUTIME are generic names: for each outcome they hold that outcome's event indicator and
+# follow-up time, so one formula serves every outcome. Every model must contain ALC_DPW.
+COX_FORMULAS <- list(
+
+  # Model 1: Crude
+  Model_1 = Surv(FUTIME, EVENT) ~ ALC_DPW,
+
+  # Model 2: Core adjustment (PRIMARY MODEL)
+  Model_2 = Surv(FUTIME, EVENT) ~ ALC_DPW + AGE + SEX + CURSMOKE + educ,
+
+  # Model 3: Additional adjustment (secondary: DIABETES and PREVHYP may be mediators, so possible overadjustment)
+  Model_3 = Surv(FUTIME, EVENT) ~ ALC_DPW + AGE + SEX + CURSMOKE + educ +
+    DIABETES + PREVHYP
+
+)
+
+PRIMARY_MODEL   <- "Model_2"
+DRINKS_PER_UNIT <- 7          # HRs are also reported per this many drinks/week (7 = about one drink a day)
+
+# Check that every variable used in the Cox models is available in MI_VARS.
+for (model_name in names(COX_FORMULAS)) {
+  required_vars <- all.vars(COX_FORMULAS[[model_name]])
+  missing_vars  <- setdiff(required_vars, MI_VARS)
+  if (length(missing_vars) > 0) {
+    stop(model_name, " contains variables missing from MI_VARS: ", paste(missing_vars, collapse = ", "))
+  }
+}
+cat("All Cox model variables are available in MI_VARS.\n")
+```
+
+<!-- ## Primary outcome: pooled models -->
+
+```{r cox-pooled}
+# Prepare datasets for Cox regression: educ as an unordered factor (treatment contrasts, level 1 = reference).
+# ordered = FALSE is needed because educ is an ordered factor after prep_for_mice / mice.
+prepare_cox_data <- function(d) {
+  d$educ <- factor(d$educ, levels = 1:4, ordered = FALSE)
+  d
+}
+
+# Fit and pool a specified model across all imputations
+fit_pooled <- function(imp, formula) {
+  fits <- lapply(seq_len(imp$m), function(i) {
+    d <- prepare_cox_data(complete(imp, i))
+    coxph(formula, data = d)
+  })
+  pool(as.mira(fits))
+}
+
+# Fit a specified model using complete cases (rows with any NA in the model are dropped)
+fit_cc <- function(d_in, outcome, formula) {
+  d <- prepare_cox_data(prep_for_mice(d_in, outcome))
+  coxph(formula, data = d)
+}
+
+# Store results for every model
+cox_results <- list()
+
+for (model_name in names(COX_FORMULAS)) {
+  formula <- COX_FORMULAS[[model_name]]
+
+  cox_results[[model_name]] <- list(
+    mi = fit_pooled(imp_primary, formula),                    # multiple imputation
+    cc = fit_cc(df_primary, PRIMARY_OUTCOME, formula)         # complete-case
+  )
+
+  cat("\n========================================\n")
+  cat(model_name, "\n")
+  cat("========================================\n")
+  print(summary(cox_results[[model_name]]$mi, conf.int = TRUE, exponentiate = TRUE), digits = 3)
+}
+```
+
+<!-- ## Proportional hazards check (primary model) -->
+
+```{r ph-check}
+# cox.zph tests whether each HR is constant over follow-up (p < 0.05 suggests it changes over time).
+# x = TRUE, model = TRUE store the data in the fit, so cox.zph does not look up `d` in the global environment.
+# Run on every completed dataset; the table summarises the p-values across the M imputations.
+ph_p <- sapply(seq_len(imp_primary$m), function(i) {
+  d <- prepare_cox_data(complete(imp_primary, i))
+  cox.zph(coxph(COX_FORMULAS[[PRIMARY_MODEL]], data = d, x = TRUE, model = TRUE))$table[, "p"]
+})
+knitr::kable(data.frame(term     = rownames(ph_p),
+                        median_p = apply(ph_p, 1, median),
+                        min_p    = apply(ph_p, 1, min),
+                        max_p    = apply(ph_p, 1, max)),
+             digits = 3, row.names = FALSE,
+             caption = paste("Proportional hazards tests (cox.zph),", PRIMARY_MODEL, "across imputations"))
+
+# Scaled Schoenfeld residuals for alcohol over time (first imputation). A flat line = constant HR.
+d_1   <- prepare_cox_data(complete(imp_primary, 1))
+zph_1 <- cox.zph(coxph(COX_FORMULAS[[PRIMARY_MODEL]], data = d_1, x = TRUE, model = TRUE))
+alc_term <- which(rownames(zph_1$table) == "ALC_DPW")   # position of alcohol among the model terms
+plot(zph_1, var = alc_term, resid = FALSE, main = "Alcohol: HR over follow-up (imputation 1)")
+abline(h = 0, lty = 3)
+```
+
+<!-- ## Primary outcome: MI vs complete-case -->
+
+```{r comparison}
+# Extract alcohol HR from a pooled model
+mi_row <- function(pooled, model_name, imp) {
+  s <- summary(pooled, conf.int = TRUE, exponentiate = TRUE)
+  r <- s[s$term == "ALC_DPW", ]
+  data.frame(model = model_name, analysis = "Multiple imputation",
+             n = nrow(imp$data), events = sum(imp$data$EVENT),
+             HR = r$estimate, lower = r$`2.5 %`, upper = r$`97.5 %`, p = r$p.value)
+}
+
+# Extract alcohol HR from a complete-case model
+cc_row <- function(fit, model_name) {
+  ci <- summary(fit)$conf.int["ALC_DPW", ]
+  data.frame(model = model_name, analysis = "Complete-case",
+             n = fit$n, events = fit$nevent,
+             HR = ci[["exp(coef)"]], lower = ci[["lower .95"]], upper = ci[["upper .95"]],
+             p = summary(fit)$coefficients["ALC_DPW", "Pr(>|z|)"])
+}
+
+# Add HR per DRINKS_PER_UNIT drinks/week: exp(k * log HR), applied to the unrounded estimates.
+add_per_unit <- function(tbl, k = DRINKS_PER_UNIT) {
+  tbl[[paste0("HR_per", k)]]    <- exp(k * log(tbl$HR))
+  tbl[[paste0("lower_per", k)]] <- exp(k * log(tbl$lower))
+  tbl[[paste0("upper_per", k)]] <- exp(k * log(tbl$upper))
+  tbl
+}
+
+# Build comparison table across all models
+comparison_rows <- list()
+
+for (model_name in names(COX_FORMULAS)) {
+  r <- cox_results[[model_name]]
+  comparison_rows[[length(comparison_rows) + 1]] <- mi_row(r$mi, model_name, imp_primary)
+  comparison_rows[[length(comparison_rows) + 1]] <- cc_row(r$cc, model_name)
+}
+
+comparison <- add_per_unit(do.call(rbind, comparison_rows))
+
+knitr::kable(comparison, digits = 3, row.names = FALSE,
+             caption = paste0("Alcohol (per +1 standard drink/week) and ", OUTCOMES[[PRIMARY_OUTCOME]]$label,
+                              ": multiple imputation vs complete-case, across models"))
+```
+
+<!-- ## Other outcomes -->
+
+```{r cox-other-outcomes}
+for (oc in other_outcomes) {
+  other_results[[oc]]$pooled <- list()
+  other_results[[oc]]$cc     <- list()
+
+  for (model_name in names(COX_FORMULAS)) {
+    formula <- COX_FORMULAS[[model_name]]
+    other_results[[oc]]$pooled[[model_name]] <- fit_pooled(other_results[[oc]]$imp, formula)
+    other_results[[oc]]$cc[[model_name]]     <- fit_cc(other_results[[oc]]$data, oc, formula)
+  }
+}
+```
+
+<!-- ## Results across outcomes -->
+
+```{r results-all}
+# Alcohol (per +1 drink/week): hazard ratio for every outcome and model, imputed and complete-case.
+rows <- list()
+
+# Primary outcome
+for (model_name in names(COX_FORMULAS)) {
+  r <- cox_results[[model_name]]
+  rows[[length(rows) + 1]] <- cbind(outcome = OUTCOMES[[PRIMARY_OUTCOME]]$label,
+                                    mi_row(r$mi, model_name, imp_primary))
+  rows[[length(rows) + 1]] <- cbind(outcome = OUTCOMES[[PRIMARY_OUTCOME]]$label,
+                                    cc_row(r$cc, model_name))
+}
+
+# Other outcomes
+for (oc in other_outcomes) {
+  r <- other_results[[oc]]
+  for (model_name in names(COX_FORMULAS)) {
+    rows[[length(rows) + 1]] <- cbind(outcome = OUTCOMES[[oc]]$label,
+                                      mi_row(r$pooled[[model_name]], model_name, r$imp))
+    rows[[length(rows) + 1]] <- cbind(outcome = OUTCOMES[[oc]]$label,
+                                      cc_row(r$cc[[model_name]], model_name))
+  }
+}
+
+across <- add_per_unit(do.call(rbind, rows))
+
+knitr::kable(across, digits = 3, row.names = FALSE,
+             caption = "Alcohol (per +1 standard drink/week) and each outcome, across all models")
+```
+
+<!-- # 14. Dose-response (primary outcome, primary model) -->
+
+<!-- ## Helpers: spline basis and pooling -->
+
+```{r dr-helpers}
+# Restricted cubic spline basis (Harrell). With k knots it gives ALC_DPW itself (the linear part) plus
+# k - 2 non-linear terms. Testing the non-linear terms = 0 is the test of departure from linearity.
+rcs_basis <- function(x, knots) {
+  k    <- length(knots)
+  pos3 <- function(u) pmax(u, 0)^3
+  norm <- (knots[k] - knots[1])^2
+  out  <- sapply(seq_len(k - 2), function(j)
+    (pos3(x - knots[j]) -
+     pos3(x - knots[k - 1]) * (knots[k] - knots[j])     / (knots[k] - knots[k - 1]) +
+     pos3(x - knots[k])     * (knots[k - 1] - knots[j]) / (knots[k] - knots[k - 1])) / norm)
+  out <- matrix(out, nrow = length(x))
+  colnames(out) <- paste0("ALC_NL", seq_len(k - 2))
+  out
+}
+
+# Knots: 5th, 35th, 65th and 95th percentiles of intake AMONG DRINKERS (Harrell's 4-knot positions).
+# Drinkers only, because the spike of non-drinkers at 0 would otherwise put several knots at 0.
+# ALC_DPW is complete, so the knots are the same in every imputed dataset.
+ALC_KNOTS <- unname(quantile(df_primary$ALC_DPW[df_primary$ALC_DPW > 0], c(0.05, 0.35, 0.65, 0.95)))
+stopifnot(!anyDuplicated(ALC_KNOTS))
+cat("Spline knots (drinks/week):", round(ALC_KNOTS, 1), "\n")
+
+# Alcohol categories (same cut-points as the descriptive table in section 9), non-drinkers = reference.
+# >30-60 and >60 are merged: too few participants and events above 60 drinks/week (counts in results-notes).
+ALC_BREAKS <- c(-Inf, 0, 15, 30, Inf)
+ALC_LABELS <- c("Non-drinkers", ">0-15", ">15-30", ">30")
+
+add_alc_vars <- function(d) {
+  # Add the spline terms and the alcohol category to a (completed) dataset.
+  d <- cbind(d, rcs_basis(d$ALC_DPW, ALC_KNOTS))
+  d$alc_cat <- cut(d$ALC_DPW, breaks = ALC_BREAKS, labels = ALC_LABELS)
+  d
+}
+
+# Fit a Cox model on every completed dataset.
+fit_each <- function(imp, formula) {
+  lapply(seq_len(imp$m), function(i) coxph(formula, data = add_alc_vars(prepare_cox_data(complete(imp, i)))))
+}
+
+# Rubin's rules with the FULL covariance matrix (needed for curves and multi-term tests).
+pool_full <- function(fits) {
+  m    <- length(fits)
+  Q    <- sapply(fits, coef)                        # terms x imputations
+  ubar <- Reduce(`+`, lapply(fits, vcov)) / m       # within-imputation variance
+  B    <- cov(t(Q))                                 # between-imputation variance
+  list(est = rowMeans(Q), ubar = ubar, B = B, T = ubar + (1 + 1 / m) * B, m = m)
+}
+
+# Pooled multi-parameter Wald test (D1; Li, Raghunathan & Rubin 1991): H0 = all `terms` are 0.
+wald_D1 <- function(pv, terms) {
+  q <- pv$est[terms]
+  U <- pv$ubar[terms, terms, drop = FALSE]
+  B <- pv$B[terms, terms, drop = FALSE]
+  k <- length(terms); m <- pv$m
+  r <- (1 + 1 / m) * sum(diag(B %*% solve(U))) / k
+  D <- as.numeric(t(q) %*% solve(U) %*% q) / (k * (1 + r))
+  t_ <- k * (m - 1)
+  v <- if (t_ > 4) 4 + (t_ - 4) * (1 + (1 - 2 / t_) / r)^2 else t_ * (1 + 1 / k) * (1 + 1 / r)^2 / 2
+  data.frame(F = D, df1 = k, df2 = v, p = pf(D, k, v, lower.tail = FALSE))
+}
+
+# Adjustment covariates of the primary model (everything except alcohol).
+ADJ_COVS <- setdiff(attr(terms(COX_FORMULAS[[PRIMARY_MODEL]]), "term.labels"), "ALC_DPW")
+cat("Adjusted for:", ADJ_COVS, "\n")
+```
+
+<!-- ## Spline model and non-linearity test -->
+
+```{r dr-spline}
+nl_terms  <- colnames(rcs_basis(0, ALC_KNOTS))
+alc_terms <- c("ALC_DPW", nl_terms)
+
+f_spline   <- reformulate(c(alc_terms, ADJ_COVS), response = quote(Surv(FUTIME, EVENT)))
+fits_spl   <- fit_each(imp_primary, f_spline)
+pv_spl     <- pool_full(fits_spl)
+
+dr_tests <- rbind(
+  cbind(test = "Non-linearity (non-linear spline terms = 0)", wald_D1(pv_spl, nl_terms)),
+  cbind(test = "Overall association (all alcohol terms = 0)", wald_D1(pv_spl, alc_terms))
+)
+knitr::kable(dr_tests, digits = 3, row.names = FALSE,
+             caption = "Dose-response tests (pooled Wald, D1), total CVD, primary model")
+```
+
+<!-- ## Dose-response curve -->
+
+```{r dr-curve, fig.width=7, fig.height=4.5}
+# Pooled log-HR vs non-drinkers (0 drinks/week) along a grid of intakes, with 95% CI from the pooled covariance.
+x_max <- quantile(df_primary$ALC_DPW, 0.99)                  # stop at the 99th percentile: data are sparse beyond
+grid  <- seq(0, x_max, length.out = 200)
+Xg    <- cbind(ALC_DPW = grid, rcs_basis(grid, ALC_KNOTS))
+X0    <- c(ALC_DPW = 0, rcs_basis(0, ALC_KNOTS)[1, ])
+Xd    <- sweep(Xg, 2, X0)                                     # difference from the reference (0 drinks)
+lp    <- as.vector(Xd %*% pv_spl$est[alc_terms])
+se    <- sqrt(rowSums((Xd %*% pv_spl$T[alc_terms, alc_terms]) * Xd))
+
+# Linear model (section 13) for comparison
+lin_beta <- summary(cox_results[[PRIMARY_MODEL]]$mi)
+lin_beta <- lin_beta$estimate[lin_beta$term == "ALC_DPW"]
+
+curve_df <- data.frame(x = grid, HR = exp(lp), lower = exp(lp - 1.96 * se), upper = exp(lp + 1.96 * se),
+                       HR_linear = exp(lin_beta * grid))
+
+ggplot(curve_df, aes(x = x)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "grey80") +
+  geom_line(aes(y = HR, linetype = "Spline (95% CI)")) +
+  geom_line(aes(y = HR_linear, linetype = "Linear")) +
+  geom_hline(yintercept = 1, linetype = "dotted") +
+  geom_rug(data = df_primary[df_primary$ALC_DPW <= x_max, ], aes(x = ALC_DPW),
+           sides = "b", alpha = 0.1, inherit.aes = FALSE) +
+  scale_y_log10() +
+  scale_linetype_manual(values = c("Spline (95% CI)" = "solid", "Linear" = "dashed"), name = NULL) +
+  labs(x = "Alcohol intake (standard drinks/week)",
+       y = "Hazard ratio vs non-drinkers (log scale)") +
+  theme_classic() +
+  theme(legend.position = "top")
+```
+
+```{r dr-points}
+# HR at selected intakes: spline vs linear model (makes the shape easy to describe in the text).
+at <- c(7, 14, 21, 35, 50, 70)
+at <- at[at <= x_max]
+idx <- sapply(at, function(a) which.min(abs(grid - a)))
+knitr::kable(data.frame(drinks_per_week = round(grid[idx]),
+                        HR_spline = curve_df$HR[idx], lower = curve_df$lower[idx], upper = curve_df$upper[idx],
+                        HR_linear = curve_df$HR_linear[idx]),
+             digits = 3, row.names = FALSE,
+             caption = "Hazard ratio vs non-drinkers at selected intakes")
+```
+
+<!-- ## Alcohol categories -->
+
+```{r dr-categories}
+# Participants and events per category: check no category is too sparse to estimate.
+cat_counts <- df_primary %>%
+  mutate(alc_cat = cut(ALC_DPW, breaks = ALC_BREAKS, labels = ALC_LABELS)) %>%
+  group_by(alc_cat) %>%
+  summarise(n = n(), events = sum(.data[[OUTCOMES[[PRIMARY_OUTCOME]]$event]]), .groups = "drop")
+
+f_cat    <- reformulate(c("alc_cat", ADJ_COVS), response = quote(Surv(FUTIME, EVENT)))
+pool_cat <- pool(as.mira(fit_each(imp_primary, f_cat)))
+s_cat    <- summary(pool_cat, conf.int = TRUE, exponentiate = TRUE)
+s_cat    <- s_cat[grepl("^alc_cat", s_cat$term), ]
+
+cat_tbl <- data.frame(category = ALC_LABELS,
+                      n        = cat_counts$n,
+                      events   = cat_counts$events,
+                      HR       = c(1, s_cat$estimate),
+                      lower    = c(NA, s_cat$`2.5 %`),
+                      upper    = c(NA, s_cat$`97.5 %`),
+                      p        = c(NA, s_cat$p.value))
+knitr::kable(cat_tbl, digits = 3, row.names = FALSE,
+             caption = paste0(OUTCOMES[[PRIMARY_OUTCOME]]$label,
+                              ": HR by alcohol category (reference = non-drinkers), ", PRIMARY_MODEL))
+```
+
+<!-- # 15. Effect modification by sex (primary outcome, primary model) -->
+
+<!-- ## Interaction test and sex-specific HRs -->
+
+```{r em-sex}
+k <- DRINKS_PER_UNIT
+covs_no_sex <- setdiff(ADJ_COVS, "SEX")
+
+# (a) Interaction model: alcohol x sex, plus the other Model 2 covariates. Imputation was done within
+#     each sex (section 11), so the imputed data do not bias this interaction towards zero.
+f_int    <- reformulate(c("ALC_DPW * SEX", covs_no_sex), response = quote(Surv(FUTIME, EVENT)))
+pv_int   <- pool_full(fit_each(imp_primary, f_int))
+int_term <- grep("^ALC_DPW:SEX", names(pv_int$est), value = TRUE)
+stopifnot(length(int_term) == 1)
+int_test <- wald_D1(pv_int, int_term)
+
+# Sex-specific alcohol log-HRs from the interaction model:
+#   reference sex (male) = ALC_DPW;  female = ALC_DPW + ALC_DPW:SEX2
+tt  <- c("ALC_DPW", int_term)
+L   <- rbind(c(1, 0), c(1, 1))
+est <- as.vector(L %*% pv_int$est[tt])
+se  <- sqrt(diag(L %*% pv_int$T[tt, tt] %*% t(L)))
+
+counts <- lapply(names(SEX_LABELS), function(code) {
+  dd <- imp_primary$data[imp_primary$data$SEX == code, ]
+  c(n = nrow(dd), events = sum(dd$EVENT))
+})
+
+em_int <- data.frame(method = "Interaction model", sex = unname(SEX_LABELS),
+                     n = sapply(counts, `[[`, "n"), events = sapply(counts, `[[`, "events"),
+                     logHR = est, lower_log = est - 1.96 * se, upper_log = est + 1.96 * se, p = 2 * pnorm(-abs(est / se)))
+
+# (b) Subgroup analyses: Model 2 (without SEX) fitted separately in men and in women.
+f_sub <- reformulate(c("ALC_DPW", covs_no_sex), response = quote(Surv(FUTIME, EVENT)))
+fit_subgroup <- function(imp, formula, code) {
+  lapply(seq_len(imp$m), function(i) {
+    d <- add_alc_vars(prepare_cox_data(complete(imp, i)))
+    coxph(formula, data = d[d$SEX == code, ])
+  })
+}
+em_sub <- do.call(rbind, lapply(seq_along(SEX_LABELS), function(j) {
+  code <- names(SEX_LABELS)[j]
+  s <- summary(pool(as.mira(fit_subgroup(imp_primary, f_sub, code))), conf.int = TRUE)
+  r <- s[s$term == "ALC_DPW", ]
+  data.frame(method = "Subgroup (stratified) model", sex = SEX_LABELS[[code]],
+             n = counts[[j]][["n"]], events = counts[[j]][["events"]],
+             logHR = r$estimate, lower_log = r$`2.5 %`, upper_log = r$`97.5 %`, p = r$p.value)
+}))
+
+# Results on the HR scale, per 1 and per DRINKS_PER_UNIT drinks/week.
+em_tbl <- rbind(em_int, em_sub)
+em_out <- data.frame(em_tbl[, c("method", "sex", "n", "events")],
+                     HR = exp(em_tbl$logHR), lower = exp(em_tbl$lower_log), upper = exp(em_tbl$upper_log),
+                     HR_perk = exp(k * em_tbl$logHR), lower_perk = exp(k * em_tbl$lower_log),
+                     upper_perk = exp(k * em_tbl$upper_log), p = em_tbl$p)
+names(em_out) <- sub("perk", paste0("per", k), names(em_out))
+
+knitr::kable(em_out, digits = 3, row.names = FALSE,
+             caption = paste0(OUTCOMES[[PRIMARY_OUTCOME]]$label, ": alcohol HR by sex, ", PRIMARY_MODEL))
+
+# Interaction: ratio of the female to the male HR, and the pooled test of no effect modification.
+b_int <- pv_int$est[int_term]; se_int <- sqrt(pv_int$T[int_term, int_term])
+cat(sprintf("\nRatio of HRs (female / male) per %d drinks/week: %.3f (95%% CI %.3f to %.3f)\n",
+            k, exp(k * b_int), exp(k * (b_int - 1.96 * se_int)), exp(k * (b_int + 1.96 * se_int))))
+cat(sprintf("Test for interaction (alcohol x sex), pooled Wald: F = %.3f, p = %.3f\n", int_test$F, int_test$p))
+```
+
+<!-- # 16. Mediation by systolic blood pressure (primary outcome, primary model) -->
+
+```{r med-setup}
+MEDIATOR <- "SYSBP"
+k        <- DRINKS_PER_UNIT
+stopifnot(MEDIATOR %in% MI_VARS)
+cat("Missing", MEDIATOR, "values before imputation:", sum(is.na(df_primary[[MEDIATOR]])), "\n")
+print(summary(df_primary[[MEDIATOR]]))
+```
+
+<!-- ## Step 1: alcohol -> mediator -->
+
+```{r med-a}
+# Is alcohol associated with the mediator (adjusted for the Model 2 covariates)? If not, there is nothing to mediate.
+f_a    <- reformulate(c("ALC_DPW", ADJ_COVS), response = MEDIATOR)
+fits_a <- lapply(seq_len(imp_primary$m), function(i) lm(f_a, data = prepare_cox_data(complete(imp_primary, i))))
+s_a    <- summary(pool(as.mira(fits_a)), conf.int = TRUE)
+r_a    <- s_a[s_a$term == "ALC_DPW", ]
+cat(sprintf("Alcohol -> %s: %.2f mmHg per %d drinks/week (95%% CI %.2f to %.2f), p = %.3g\n",
+            MEDIATOR, k * r_a$estimate, k, k * r_a$`2.5 %`, k * r_a$`97.5 %`, r_a$p.value))
+```
+
+<!-- ## Step 2: difference method -->
+
+```{r med-diff}
+# Total association = Model 2. "Direct" = Model 2 + mediator.
+# Proportion explained = (log HR_total - log HR_direct) / log HR_total.
+f_total  <- COX_FORMULAS[[PRIMARY_MODEL]]
+f_direct <- update(f_total, as.formula(paste(". ~ . +", MEDIATOR)))
+
+pv_total  <- pool_full(fit_each(imp_primary, f_total))
+pv_direct <- pool_full(fit_each(imp_primary, f_direct))
+
+hr_row <- function(pv, term, label, scale) {
+  b <- pv$est[[term]]; se <- sqrt(pv$T[term, term])
+  data.frame(model = label, term = term, per = scale,
+             HR = exp(scale * b), lower = exp(scale * (b - 1.96 * se)), upper = exp(scale * (b + 1.96 * se)))
+}
+med_tbl <- rbind(
+  hr_row(pv_total,  "ALC_DPW", paste(PRIMARY_MODEL, "(total)"),            k),
+  hr_row(pv_direct, "ALC_DPW", paste(PRIMARY_MODEL, "+", MEDIATOR),        k),
+  hr_row(pv_direct, MEDIATOR,  paste(PRIMARY_MODEL, "+", MEDIATOR),        10)   # mediator per 10 mmHg
+)
+knitr::kable(med_tbl, digits = 3, row.names = FALSE,
+             caption = paste0(OUTCOMES[[PRIMARY_OUTCOME]]$label, ": alcohol HR (per ", k,
+                              " drinks/week) with and without ", MEDIATOR))
+
+b_total  <- pv_total$est[["ALC_DPW"]]
+b_direct <- pv_direct$est[["ALC_DPW"]]
+pe_point <- (b_total - b_direct) / b_total
+cat(sprintf("\nProportion of the association explained by %s: %.1f%%\n", MEDIATOR, 100 * pe_point))
+```
+
+<!-- ## Step 3: bootstrap confidence interval -->
+
+```{r med-boot}
+# Bootstrap within each imputed dataset (BOOT_B samples each), pooling all M x BOOT_B estimates and taking
+# the 2.5th and 97.5th percentiles (MI-then-bootstrap; Schomaker & Heumann 2018). Takes a few minutes.
+set.seed(SEED)
+pe_boot <- unlist(lapply(seq_len(imp_primary$m), function(i) {
+  d <- prepare_cox_data(complete(imp_primary, i))
+  replicate(BOOT_B, {
+    db <- d[sample.int(nrow(d), replace = TRUE), ]
+    bt <- coef(coxph(f_total,  data = db))[["ALC_DPW"]]
+    bd <- coef(coxph(f_direct, data = db))[["ALC_DPW"]]
+    (bt - bd) / bt
+  })
+}))
+pe_ci <- quantile(pe_boot, c(0.025, 0.975))
+cat(sprintf("Proportion explained by %s: %.1f%% (95%% bootstrap CI %.1f%% to %.1f%%), %d bootstrap samples\n",
+            MEDIATOR, 100 * pe_point, 100 * pe_ci[1], 100 * pe_ci[2], length(pe_boot)))
+```
+
+# Abstract
+Background: Observational studies report lower cardiovascular disease (CVD) risk with light-to-moderate drinking, but this may reflect confounding and reverse causality. This analysis assessed the association of alcohol intake with incident total CVD and its subtypes, its dose–response shape, mediation by systolic blood pressure (SBP) and modification by sex.
+
+Methods: Baseline participants of the Framingham Heart Study teaching dataset (simulated alcohol intake) free of prevalent disease were analysed (total CVD: n = 4,215; 996 events; up to 24 years’ follow-up). Cox regression adjusted for age, sex, smoking and education, with multiple imputation for missing covariates. Restricted cubic splines tested non-linearity; mediation used the difference method with bootstrapping; effect modification used interaction tests and sex-stratified models.
+
+Results: Each 7 drinks/week was associated with lower total CVD hazard (HR 0.93, 95% CI 0.89–0.98) and CHD hazard (HR 0.94, 0.90–0.98), but not stroke (HR 0.98, 0.91–1.06). The unadjusted HR was 1.00. There was no evidence of non-linearity (p = 0.70), SBP mediation or sex interaction (p = 0.33).
+
+Conclusions: The inverse association emerged only after adjustment and may reflect residual confounding and sick-quitter bias; given the simulated exposure, it should not be interpreted causally.
+
+# Introduction
+
+Alcohol consumption has been extensively examined as a modifiable risk factor for cardiovascular disease (CVD), the leading cause of death worldwide [@who2021cvd]. Heavy drinking, defined as more than 60 g/day in men and more than 40 g/day in women[@fernandez2015cardiovascular; @di2006alcohol], is well established as a driver of CVD morbidity and mortality [@gunzerath2004national] . Conversely, many observational studies have suggested that light-to-moderate drinking is linked to lower CVD risk, with the lowest risk of coronary heart disease (CHD) mortality at one to two drinks per day [@ronksley2011association]. However, this pattern may not hold across subtypes: higher intake has been associated with lower myocardial infarction risk but higher stroke risk [@wood2018risk].
+The protective association observed in light-to-moderate drinkers may partly reflect confounding and differences between drinking populations. Characteristics such as age, sex, smoking behaviour and education may differ between individuals with varying levels of alcohol consumption and independently influence cardiovascular risk. Reverse causality is another potential source of bias, as non-drinkers may include former drinkers who stopped consuming alcohol due to ill health; once such biases are accounted for, low-volume drinking shows no mortality benefit [@stockwell2016moderate]. These considerations highlight the importance of accounting for potential confounders and examining the shape of the dose–response relationship rather than assuming a linear association.
+Two further questions concern mechanism and heterogeneity. Reducing alcohol intake lowers blood pressure in a dose-dependent manner [@roerecke2017effect], making systolic blood pressure (SBP) a plausible mediator. Sex is a plausible effect modifier, as the association between alcohol and hypertension differs between men and women [@roerecke2018sex].
+
+The Framingham Heart Study teaching dataset is an anonymised version of a community-based cohort established to investigate CVD risk factors [@mahmood2014framingham]. Participants aged 32–70 years were followed for up to 24 years. Alcohol intake was simulated for this dataset, so findings are a methodological exercise and not valid scientific evidence. This analysis aims to assess the association of habitual alcohol intake with the incidence of total CVD and its subtypes (CHD and stroke). The secondary objectives are to: assess whether there is a dose–response relationship between alcohol intake and CVD risk; estimate the extent to which SBP mediates this association; and assess whether sex modifies the association, using tests for interaction and subgroup analyses.
+
+
+# Methods
+## Study population
+
+Analyses used the baseline examination (n = 4,434), as alcohol was measured only then. To ensure exposure preceded disease and reduce reverse causality, participants with prevalent disease were excluded: prevalent CHD or stroke for total CVD (n = 219) and the relevant condition for each subtype, leaving 4,215 participants for total CVD (Appendix Table A1). Logical-consistency checks found no inconsistent values; 18 implausible values (total cholesterol 10, glucose 8) were set to missing rather than excluding participants, retaining their valid data (Appendix Table A2).
+
+## Exposure and outcomes
+
+Alcohol (standard drinks/week) was modelled continuously and in categories (0 [reference], >0–15, >15–30, >30), the top cut-point approximating the WHO high-risk threshold [@who2000alcohol]. Outcomes were incident total CVD (primary), CHD and stroke, analysed separately because alcohol may affect them in opposite directions [@wood2018risk]; participants were censored at death, last contact or end of follow-up.
+
+## Covariates
+
+The primary model adjusted for age, sex, smoking and education (a socioeconomic proxy), as these influence both drinking and CVD but are not caused by drinking [@wood2018risk; @schultz2018socioeconomic]. Diabetes and hypertension, which alcohol may affect [@roerecke2018sex; @knott2015alcohol], were added only in a secondary model to avoid over-adjustment; BMI and cholesterol were not adjusted for, being on the causal pathway [@holmes2014association].
+
+## Missing data
+
+Among analysis-model variables, only education was missing (105 participants, 2.5%); 14.1% of participants had at least one missing covariate overall, mainly glucose (Appendix Table A3). Missingness in these covariates was associated with observed characteristics, including sex and smoking, which rules out data missing completely at random; missing at random (MAR) was assumed, as it cannot be tested. To retain all participants and use information from auxiliary covariates under MAR, data were multiply imputed with 20 datasets [@white2011multiple], separately by sex to preserve the alcohol–sex interaction, including the event indicator and Nelson–Aalen cumulative hazard [@white2009imputing], and pooled using Rubin's rules [@rubin1987multiple]. Complete-case analysis (n = 4,110) was performed as a sensitivity analysis.
+
+## Primary analysis
+
+Associations were estimated using Cox proportional hazards regression, which accommodates censoring and variable follow-up, with time since baseline as the timescale. Three models were fitted for each outcome: unadjusted (Model 1); adjusted for age, sex, smoking and education (Model 2, primary); and additionally for diabetes and hypertension (Model 3). HRs are reported per 7 drinks/week (about one drink daily). The proportional hazards assumption was assessed using scaled Schoenfeld residuals in each imputed dataset (Appendix Table A4). Secondary analyses (dose–response, mediation and effect modification) used total CVD only, as the primary outcome. Tests were two-sided at α = 0.05 with 95% CIs. Analyses used R version 4.5.1 with the survival (3.8-3) and mice (3.19.0) packages..
+
+## Dose–response
+
+To avoid assuming linearity, given the reported J-shaped association, alcohol was modelled using a restricted cubic spline in Model 2, with four knots at the 5th, 35th, 65th and 95th percentiles of intake among drinkers [@harrell2015regression], to avoid knots collapsing at zero. Non-linearity was tested with a pooled Wald test of the non-linear spline terms [@li1991large], with the categorical model as a complementary check.
+
+## Mediation
+
+SBP was examined as a potential mediator because alcohol raises blood pressure [@roerecke2017effect; @holmes2014association] and SBP is an established CVD risk factor. Using the difference method, the proportion explained was estimated as the percentage change in the alcohol log-HR after adding SBP to Model 2, with a 95% CI from bootstrapping (100 resamples per imputed dataset, pooled) [@schomaker2018bootstrap]. As SBP was measured at the same examination as alcohol, temporal ordering cannot be established.
+
+## Effect modification
+
+Sex was examined as a potential effect modifier given evidence that the alcohol–hypertension association differs by sex [@roerecke2018sex]. An alcohol × sex interaction term was added to Model 2 and tested using a pooled Wald test [@li1991large], and Model 2 was also fitted separately in men and women.
+
+
+
+# Results
+
+```{r results-setup, include=FALSE}
+# Helpers and every number quoted in the Results text below. Nothing is typed by hand: the text, tables and
+# figure are all built from the analysis objects above, so they always match the analysis.
+k <- DRINKS_PER_UNIT
+
+fmt_n   <- function(x) ifelse(is.na(x), "-", format(x, big.mark = ",", trim = TRUE))   # 1234 -> "1,234"; NA -> "-"
+fmt_pct <- function(n, d) sprintf("%s (%.1f%%)", format(n, big.mark = ",", trim = TRUE), 100 * n / d)
+ci_tab  <- function(est, lo, hi, d = 2) {                                     # tables: "0.92 (0.88-0.96)"
+  sep <- ifelse(lo < 0 | hi < 0, " to ", "-")                                  # " to " when a limit is negative
+  sprintf(paste0("%.", d, "f (%.", d, "f%s%.", d, "f)"), est, lo, sep, hi)
+}
+ci_txt  <- function(est, lo, hi, d = 2) sprintf(paste0("%.", d, "f (95%% CI %.", d, "f to %.", d, "f)"), est, lo, hi)
+p_tab   <- function(p) ifelse(is.na(p), "", ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)))
+p_txt   <- function(p) ifelse(p < 0.001, "p < 0.001", sprintf("p = %.3f", p))
+
+save_table <- function(tbl, name) {
+  # Write the table to OUT_DIR as a CSV when EXPORT_CSV is TRUE; returns the table unchanged.
+  if (EXPORT_CSV) {
+    path <- file.path(OUT_DIR, paste0(name, ".csv"))
+    write.csv(tbl, path, row.names = FALSE)
+    cat("Saved", path, "\n")
+  }
+  invisible(tbl)
+}
+
+# Alcohol HR per k drinks/week for one outcome/model/analysis, taken from the `across` table (section 13).
+get_hr <- function(oc, model, analysis = "Multiple imputation") {
+  r <- across[across$outcome == OUTCOMES[[oc]]$label & across$model == model & across$analysis == analysis, ]
+  stopifnot(nrow(r) == 1)
+  list(hr = r[[paste0("HR_per", k)]], lo = r[[paste0("lower_per", k)]], hi = r[[paste0("upper_per", k)]],
+       p = r$p, n = r$n, events = r$events)
+}
+hr_txt <- function(h) paste0(ci_txt(h$hr, h$lo, h$hi), ", ", p_txt(h$p))
+
+ev_col <- OUTCOMES[[PRIMARY_OUTCOME]]$event
+tm_col <- OUTCOMES[[PRIMARY_OUTCOME]]$time
+drinkers <- df_primary$ALC_DPW[df_primary$ALC_DPW > 0]
+
+res <- list(
+  n          = fmt_n(nrow(df_primary)),
+  events     = fmt_n(sum(df_primary[[ev_col]])),
+  event_pct  = sprintf("%.1f", 100 * mean(df_primary[[ev_col]])),
+  py         = fmt_n(round(sum(df_primary[[tm_col]]) / 365.25)),
+  fu_med     = sprintf("%.1f", median(df_primary[[tm_col]]) / 365.25),
+  nondrink   = sprintf("%.1f", 100 * mean(df_primary$ALC_DPW == 0)),
+  alc_med    = sprintf("%.1f", median(drinkers)),
+  alc_iqr    = sprintf("%.1f to %.1f", quantile(drinkers, 0.25), quantile(drinkers, 0.75)),
+  m1 = get_hr(PRIMARY_OUTCOME, "Model_1"),
+  m2 = get_hr(PRIMARY_OUTCOME, PRIMARY_MODEL),
+  m3 = get_hr(PRIMARY_OUTCOME, "Model_3"),
+  m2_cc = get_hr(PRIMARY_OUTCOME, PRIMARY_MODEL, "Complete-case"),
+  ph_global = median(ph_p["GLOBAL", ]),
+  ph_flag   = setdiff(rownames(ph_p)[apply(ph_p, 1, median) < 0.05], "GLOBAL")
+)
+res$m2_dir <- if (res$m2$hr < 1) "lower" else "higher"
+
+# Subtype sentence, one clause per other outcome (Model 2).
+res$subtypes <- paste(sapply(other_outcomes, function(oc) {
+  h <- get_hr(oc, PRIMARY_MODEL)
+  sprintf("%s (%s events): HR %s", OUTCOMES[[oc]]$label, fmt_n(h$events), ci_txt(h$hr, h$lo, h$hi))
+}), collapse = "; ")
+
+# Proportional hazards sentence.
+res$ph_txt <- if (length(res$ph_flag) == 0) {
+  sprintf("No term showed evidence of non-proportional hazards (median global p = %.2f; Appendix Table A4).", res$ph_global)
+} else {
+  sprintf("The median p-value was below 0.05 for %s (median global p = %.2f; Appendix Table A4).",
+          paste(res$ph_flag, collapse = ", "), res$ph_global)
+}
+
+# Dose-response.
+res$nl_p      <- dr_tests$p[1]
+res$overall_p <- dr_tests$p[2]
+res$cats <- paste(sprintf("%s drinks/week: HR %s", cat_tbl$category[-1],
+                          ci_txt(cat_tbl$HR[-1], cat_tbl$lower[-1], cat_tbl$upper[-1])), collapse = "; ")
+
+# Mediation (k drinks/week).
+res$a_path <- sprintf("%.2f mmHg (95%% CI %.2f to %.2f), %s", k * r_a$estimate, k * r_a$`2.5 %`, k * r_a$`97.5 %`,
+                      p_txt(r_a$p.value))
+res$med_total  <- ci_txt(med_tbl$HR[1], med_tbl$lower[1], med_tbl$upper[1])
+res$med_direct <- ci_txt(med_tbl$HR[2], med_tbl$lower[2], med_tbl$upper[2])
+res$pe         <- sprintf("%.1f%% (95%% bootstrap CI %.1f%% to %.1f%%)", 100 * pe_point, 100 * pe_ci[1], 100 * pe_ci[2])
+res$sbp_cvd <- ci_txt(med_tbl$HR[3], med_tbl$lower[3], med_tbl$upper[3])
+
+# Effect modification (subgroup models, k drinks/week) and the interaction test.
+em_s <- em_out[em_out$method == "Subgroup (stratified) model", ]
+res$em_sex <- setNames(lapply(seq_len(nrow(em_s)), function(i)
+  ci_txt(em_s[[paste0("HR_per", k)]][i], em_s[[paste0("lower_per", k)]][i], em_s[[paste0("upper_per", k)]][i])),
+  em_s$sex)
+res$int_p     <- int_test$p
+res$int_ratio <- ci_txt(exp(k * b_int), exp(k * (b_int - 1.96 * se_int)), exp(k * (b_int + 1.96 * se_int)))
+
+# Key differences between non-drinkers and the top alcohol category (for the participant characteristics text).
+grp <- cut(df_primary$ALC_DPW, breaks = ALC_BREAKS, labels = ALC_LABELS)
+top <- tail(ALC_LABELS, 1)
+pct_in <- function(x, g, val) sprintf("%.0f%%", 100 * mean(x[grp == g] == val, na.rm = TRUE))
+res$fem_non <- pct_in(df_primary$SEX, "Non-drinkers", 2);  res$fem_top <- pct_in(df_primary$SEX, top, 2)
+res$smk_non <- pct_in(df_primary$CURSMOKE, "Non-drinkers", 1); res$smk_top <- pct_in(df_primary$CURSMOKE, top, 1)
+res$age_non <- sprintf("%.1f", mean(df_primary$AGE[grp == "Non-drinkers"]))
+res$age_top <- sprintf("%.1f", mean(df_primary$AGE[grp == top]))
+
+# For Appendix B2: participants and events above 60 drinks/week (justifies merging the >30-60 and >60 categories).
+res$over60_n      <- sum(df_primary$ALC_DPW > 60)
+res$over60_events <- sum(df_primary[[ev_col]][df_primary$ALC_DPW > 60])
+```
+
+## Participant characteristics
+
+Of `r res$n` participants in the total CVD cohort, `r res$events` (`r res$event_pct`%) developed CVD over
+`r res$py` person-years (median follow-up `r res$fu_med` years). `r res$nondrink`% were non-drinkers; among drinkers,
+median intake was `r res$alc_med` drinks/week (IQR `r res$alc_iqr`). Baseline characteristics by alcohol category are
+shown in Table 1. Compared with non-drinkers, participants drinking `r top` drinks/week were less often female (`r res$fem_top` vs
+`r res$fem_non`), more often current smokers (`r res$smk_top` vs `r res$smk_non`) and slightly younger (mean age
+`r res$age_top` vs `r res$age_non` years).
+
+```{r table1, include=TRUE}
+# Table 1: baseline characteristics by alcohol category (observed data, before imputation).
+t1 <- df_primary
+t1$grp <- cut(t1$ALC_DPW, breaks = ALC_BREAKS, labels = ALC_LABELS)
+groups <- c(list(Overall = t1), split(t1, t1$grp))
+
+mean_sd <- function(x) sprintf("%.1f (%.1f)", mean(x, na.rm = TRUE), sd(x, na.rm = TRUE))
+n_pct   <- function(x, val = 1) {                      # n (%) of non-missing values equal to `val`
+  x <- as.character(x[!is.na(x)])
+  sprintf("%s (%.1f)", fmt_n(sum(x == as.character(val))), 100 * mean(x == as.character(val)))
+}
+t1_rows <- list(
+  "Age, years"                         = function(d) mean_sd(d$AGE),
+  "Female"                             = function(d) n_pct(d$SEX, 2),
+  "Current smoker"                     = function(d) n_pct(d$CURSMOKE, 1),
+  "Cigarettes/day (current smokers)"   = function(d) mean_sd(d$CIGPDAY[d$CURSMOKE == 1]),
+  "Education: 0-11 years"              = function(d) n_pct(d$educ, 1),
+  "Education: high school/GED"         = function(d) n_pct(d$educ, 2),
+  "Education: some college/vocational" = function(d) n_pct(d$educ, 3),
+  "Education: college degree"          = function(d) n_pct(d$educ, 4),
+  "Systolic BP, mmHg"                  = function(d) mean_sd(d$SYSBP),
+  "BMI, kg/m2"                         = function(d) mean_sd(d$BMI),
+  "Total cholesterol, mg/dL"           = function(d) mean_sd(d$TOTCHOL),
+  "Diabetes"                           = function(d) n_pct(d$DIABETES, 1),
+  "Prevalent hypertension"             = function(d) n_pct(d$PREVHYP, 1),
+  "Antihypertensive medication"        = function(d) n_pct(d$BPMEDS, 1),
+  "Total CVD events"                   = function(d) n_pct(d[[ev_col]], 1)
+)
+table1 <- data.frame(Characteristic = names(t1_rows),
+                     sapply(groups, function(g) sapply(t1_rows, function(f) f(g))),
+                     check.names = FALSE, row.names = NULL)
+grp_lab <- ifelse(names(groups) %in% c("Overall", "Non-drinkers"), names(groups), paste(names(groups), "drinks/wk"))
+names(table1)[-1] <- sprintf("%s (n = %s)", grp_lab, sapply(groups, function(g) fmt_n(nrow(g))))
+
+save_table(table1, "table1_baseline")
+knitr::kable(table1, row.names = FALSE, align = c("l", rep("r", length(groups))),
+             caption = paste("Table 1. Baseline characteristics of the total CVD cohort by alcohol intake. Values are",
+                             "mean (SD) or n (%) of participants with non-missing data, before imputation."))
+```
+
+## Primary analysis
+
+In the primary model (Model 2), each additional `r k` drinks/week was associated with a `r res$m2_dir` hazard of total
+CVD (HR `r hr_txt(res$m2)`). The corresponding HRs were `r ci_txt(res$m1$hr, res$m1$lo, res$m1$hi)` unadjusted
+(Model 1) and `r ci_txt(res$m3$hr, res$m3$lo, res$m3$hi)` with additional adjustment for diabetes and hypertension
+(Model 3); complete-case analysis gave `r ci_txt(res$m2_cc$hr, res$m2_cc$lo, res$m2_cc$hi)` (Table 2). For the
+subtypes, Model 2 estimates were: `r res$subtypes`. `r res$ph_txt`
+
+```{r table2, include=TRUE}
+# Table 2: alcohol HR per k drinks/week for each outcome and model (MI unless stated), plus Model 2 complete-case.
+table2 <- do.call(rbind, lapply(OUTCOMES_TO_RUN, function(oc) {
+  h  <- lapply(c("Model_1", "Model_2", "Model_3"), function(m) get_hr(oc, m))
+  cc <- get_hr(oc, PRIMARY_MODEL, "Complete-case")
+  data.frame(Outcome = OUTCOMES[[oc]]$label,
+             `Participants (events)` = sprintf("%s (%s)", fmt_n(h[[2]]$n), fmt_n(h[[2]]$events)),
+             `Model 1` = ci_tab(h[[1]]$hr, h[[1]]$lo, h[[1]]$hi),
+             `Model 2` = ci_tab(h[[2]]$hr, h[[2]]$lo, h[[2]]$hi),
+             `p (Model 2)` = p_tab(h[[2]]$p),
+             `Model 3` = ci_tab(h[[3]]$hr, h[[3]]$lo, h[[3]]$hi),
+             `Model 2, complete-case` = sprintf("%s [n = %s]", ci_tab(cc$hr, cc$lo, cc$hi), fmt_n(cc$n)),
+             check.names = FALSE)
+}))
+save_table(table2, "table2_primary_results")
+knitr::kable(table2, row.names = FALSE, align = c("l", rep("r", ncol(table2) - 1)),
+             caption = paste0("Table 2. Hazard ratios (95% CI) for total CVD and its subtypes per ", k,
+                              " standard drinks/week. Model 1: unadjusted; Model 2 (primary): age, sex, current ",
+                              "smoking, education; Model 3: Model 2 + diabetes, prevalent hypertension. Multiple ",
+                              "imputation (", M, " datasets) unless stated."))
+```
+
+## Dose-response
+
+The test for non-linearity gave `r p_txt(res$nl_p)` (overall association `r p_txt(res$overall_p)`; Figure 1).
+Compared with non-drinkers, HRs by category were: `r res$cats` (Table 3).
+
+```{r figure1, fig.width=7, fig.height=4.5, fig.cap=sprintf("Figure 1. Hazard ratio of total CVD by alcohol intake relative to non-drinkers (Model 2), restricted cubic spline with 4 knots (solid, 95%% CI shaded) and linear model (dashed). Test for non-linearity: %s. Curve truncated at the 99th percentile of intake; rug marks show individual intakes.", p_txt(dr_tests$p[1])), include=TRUE}
+# Figure 1: dose-response curve (built from curve_df, section 14). Y-axis breaks are set from the data.
+y_rng  <- range(c(curve_df$lower, curve_df$upper, curve_df$HR_linear))
+breaks <- pretty(y_rng, n = 6)
+breaks <- breaks[breaks > 0]
+fig1 <- ggplot(curve_df, aes(x = x)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "grey80") +
+  geom_line(aes(y = HR, linetype = "Spline (95% CI)")) +
+  geom_line(aes(y = HR_linear, linetype = "Linear")) +
+  geom_hline(yintercept = 1, linetype = "dotted") +
+  geom_rug(data = df_primary[df_primary$ALC_DPW <= x_max, ], aes(x = ALC_DPW),
+           sides = "b", alpha = 0.1, inherit.aes = FALSE) +
+  scale_y_log10(breaks = breaks) +
+  scale_linetype_manual(values = c("Spline (95% CI)" = "solid", "Linear" = "dashed"), name = NULL) +
+  labs(x = "Alcohol intake (standard drinks/week)", y = "Hazard ratio vs non-drinkers (log scale)") +
+  theme_classic(base_size = 11) +
+  theme(legend.position = "top")
+if (EXPORT_CSV) ggsave(file.path(OUT_DIR, "figure1_dose_response.png"), fig1, width = 7, height = 4.5, dpi = 300)
+fig1
+```
+
+## Mediation by systolic blood pressure
+
+SBP was associated with total CVD (HR per 10 mmHg `r res$sbp_cvd`). Each `r k` drinks/week was associated with a difference in SBP of `r res$a_path`. Adding SBP to Model 2 changed the
+alcohol HR from `r res$med_total` to `r res$med_direct`, corresponding to `r res$pe` of the association explained by
+SBP (Table 3). `r if (pe_ci[1] < 0 & pe_ci[2] > 0) "The bootstrap confidence interval included zero, so there was no evidence that SBP explained the association." else ""`
+
+## Effect modification by sex
+
+The HR per `r k` drinks/week was `r res$em_sex[["Male"]]` in men and `r res$em_sex[["Female"]]` in women
+(sex-stratified models). The test for interaction gave `r p_txt(res$int_p)` (ratio of HRs, women vs men: `r res$int_ratio`; Table 3),
+`r if (res$int_p >= 0.05) "providing no statistical evidence that the association differed by sex" else "indicating that the association differed by sex"`.
+
+
+```{r table3, include=TRUE}
+# Table 3: secondary objectives (total CVD, Model 2): dose-response categories, mediation and effect modification.
+pk <- paste0("per ", k, " drinks/week")
+table3 <- rbind(
+  data.frame(Analysis = "Dose-response", Estimate = cat_tbl$category,
+             `Participants (events)` = sprintf("%s (%s)", fmt_n(cat_tbl$n), fmt_n(cat_tbl$events)),
+             `Value (95% CI)` = ifelse(is.na(cat_tbl$lower), "1.00 (reference)",
+                                       ci_tab(cat_tbl$HR, cat_tbl$lower, cat_tbl$upper)),
+             p = p_tab(cat_tbl$p), check.names = FALSE),
+  data.frame(Analysis = "Dose-response", Estimate = "Test for non-linearity (spline)",
+             `Participants (events)` = "", `Value (95% CI)` = "", p = p_tab(res$nl_p), check.names = FALSE),
+  data.frame(Analysis = "Mediation (SBP)",
+             Estimate = c(paste0("Alcohol -> SBP, mmHg ", pk), paste0("HR ", pk, ", Model 2"),
+                          paste0("HR ", pk, ", Model 2 + SBP"), "Proportion explained, %"),
+             `Participants (events)` = "",
+             `Value (95% CI)` = c(ci_tab(k * r_a$estimate, k * r_a$`2.5 %`, k * r_a$`97.5 %`),
+                                  ci_tab(med_tbl$HR[1], med_tbl$lower[1], med_tbl$upper[1]),
+                                  ci_tab(med_tbl$HR[2], med_tbl$lower[2], med_tbl$upper[2]),
+                                  ci_tab(100 * pe_point, 100 * pe_ci[1], 100 * pe_ci[2], d = 1)),
+             p = c(p_tab(r_a$p.value), "", "", ""), check.names = FALSE),
+  data.frame(Analysis = "Effect modification (sex)",
+             Estimate = c(paste0("HR ", pk, ", ", em_s$sex), "Ratio of HRs (women vs men) and interaction test"),
+             `Participants (events)` = c(sprintf("%s (%s)", fmt_n(em_s$n), fmt_n(em_s$events)), ""),
+             `Value (95% CI)` = c(ci_tab(em_s[[paste0("HR_per", k)]], em_s[[paste0("lower_per", k)]],
+                                         em_s[[paste0("upper_per", k)]]),
+                                  ci_tab(exp(k * b_int), exp(k * (b_int - 1.96 * se_int)), exp(k * (b_int + 1.96 * se_int)))),
+             p = c(p_tab(em_s$p), p_tab(res$int_p)), check.names = FALSE)
+)
+save_table(table3, "table3_secondary_results")
+knitr::kable(table3, row.names = FALSE, align = c("l", "l", "r", "r", "r"),
+             caption = paste0("Table 3. Secondary analyses for total CVD (Model 2, multiple imputation). Dose-response: ",
+                              "HR by category vs non-drinkers. Mediation: difference method, CI from ",
+                              length(pe_boot), " bootstrap samples. Effect modification: sex-stratified models; ",
+                              "interaction tested with a pooled Wald test."))
+```
+
+```{r results-notes}
+# Numbers for Appendix B2 (hidden from the report; printed when the chunk is run interactively).
+cat(sprintf("For Appendix B2: ALC_DPW > 60 drinks/week: %d participants, %d events\n",
+            res$over60_n, res$over60_events))
+```
+
+# Discussion
+
+Higher alcohol intake was associated with a lower hazard of total CVD and CHD after adjustment for confounders, with no clear association with stroke. There was no statistical evidence of departure from linearity. There was no evidence that SBP mediated the association, as alcohol was not significantly associated with SBP and the confidence interval for the proportion explained included zero, nor that the association differed by sex.
+
+The inverse CHD association and null stroke association broadly mirror observational meta-analyses [@ronksley2011association], although pooled data suggest higher stroke risk with increasing intake [@wood2018risk]. The absence of a J-shaped association departs from much of the literature and may reflect the simulated exposure or the small highest-intake group. Notably, the HR moved from 1.00 unadjusted to 0.93 after adjustment, potentially reflecting marked differences in sex and smoking across alcohol categories (Table 1). This sensitivity to confounding echoes critiques of observational alcohol research [@stockwell2016moderate] and genetic evidence that, contrary to observational findings, lower intake reduces CHD risk [@holmes2014association]. The absence of an SBP association is consistent with trial evidence that blood pressure falls with alcohol reduction mainly among heavier drinkers [@roerecke2017effect], whereas most drinkers here drank moderately.
+
+Strengths include up to 24 years of follow-up, a pre-specified protocol, multiple imputation incorporating the outcome and performed separately by sex, and consistent complete-case and extended-model estimates. Limitations are substantial. Non-drinkers could not be separated into lifetime abstainers and former drinkers, so sick-quitter bias could make drinking appear protective. Residual confounding is likely, as education is a crude socioeconomic proxy and diet and physical activity were unmeasured. Alcohol was measured once, so changes in consumption over 24 years would cause misclassification, likely attenuating estimates towards the null. The mediation analysis was limited by concurrent measurement of SBP and alcohol, antihypertensive treatment and the non-collapsibility of hazard ratios. Estimates are cause-specific hazards, and the >30 drinks/week category was imprecise. Above all, alcohol intake was simulated, so findings cannot be interpreted as evidence of real-world alcohol effects.
+
+Methodologically, estimates were sensitive to adjustment and reference-group definition, and dose–response shape should be tested rather than assumed. Future analyses should distinguish former from lifetime non-drinkers and validate findings using measured alcohol exposure and designs less prone to confounding, such as Mendelian randomisation.
+
+# Conclusion
+
+Higher alcohol intake was associated with lower total CVD and CHD hazards but not stroke, with no evidence of non-linearity, SBP mediation or effect modification by sex. As the association emerged only after adjustment and non-drinkers may include former drinkers, it should not be interpreted causally, particularly given the simulated exposure.
+
+# References
+
+<div id="refs"></div>
+
+# Appendix tables
+
+## Table A1. Participant flow by outcome
+
+```{r appendix-a1, include=TRUE}
+# One column per outcome. Baseline row = participants available; exclusion rows = participants removed at that step.
+outcome_data <- c(setNames(list(df_primary), PRIMARY_OUTCOME), lapply(other_results, `[[`, "data"))
+steps <- unique(FLOW$step[FLOW$outcome %in% OUTCOMES_TO_RUN])
+
+a1 <- data.frame(Step = steps, stringsAsFactors = FALSE)
+for (oc in OUTCOMES_TO_RUN) {
+  f <- FLOW[FLOW$outcome == oc, ]
+  stopifnot(!anyDuplicated(f$step))                     # each step must be logged exactly once per outcome
+  val <- ifelse(f$step == "Baseline participants", f$n_remaining, f$n_removed)
+  a1[[OUTCOMES[[oc]]$label]] <- fmt_n(val[match(steps, f$step)])   # "-" = step not applied to this outcome
+}
+
+final_n <- sapply(OUTCOMES_TO_RUN, function(oc) tail(FLOW$n_remaining[FLOW$outcome == oc], 1))
+events  <- sapply(OUTCOMES_TO_RUN, function(oc) sum(outcome_data[[oc]][[OUTCOMES[[oc]]$event]]))
+stopifnot(all(final_n == sapply(outcome_data[OUTCOMES_TO_RUN], nrow)))   # the flow must match the analysis datasets
+
+a1 <- rbind(a1, c("Analysis cohort", fmt_n(final_n)), c("Events", fmt_n(events)))
+save_table(a1, "appendix_A1_participant_flow")
+knitr::kable(a1, row.names = FALSE, align = c("l", rep("r", length(OUTCOMES_TO_RUN))),
+             caption = paste("Table A1. Participant flow by outcome. Exclusions were applied in order, so each count",
+                             "excludes participants already removed; cleaning steps removed no participants."))
+```
+
+## Table A2. Data cleaning: values set to missing or recoded
+
+```{r appendix-a2, include=TRUE}
+# Rationale for each plausibility limit (one line per variable in CUTOFFS_PRIMARY).
+CUTOFF_RATIONALE <- c(
+  TOTCHOL = "Total cholesterol > 310 mg/dL in untreated adults suggests familial hypercholesterolaemia, a rare inherited disorder [@genereviews_fh]; values > 400 mg/dL were therefore treated as probable recording errors, though some may be genuine",
+  HEARTRTE = "Incompatible with a resting clinic measurement",
+  GLUCOSE = "Below 45 mg/dL is beyond clinically significant (level 2) hypoglycaemia (< 54 mg/dL) [@ada2024hypo]; values above 370 mg/dL fall within the range seen in hyperglycaemic crises (DKA 200-600 mg/dL; HHS > 600 mg/dL) [@endotext_crises]. Both are unlikely in a routine clinic visit, so were treated as probable recording errors; some may be genuine",
+  BMI      = "Outside the plausible adult range [@who2000obesity]"
+)
+CUTOFF_UNITS <- c(TOTCHOL = "mg/dL", HEARTRTE = "beats/min", GLUCOSE = "mg/dL", BMI = "kg/m2")
+stopifnot(setequal(names(CUTOFF_RATIONALE), names(CUTOFFS_PRIMARY)))   # every cutoff needs a rationale
+
+# Logic-check and CIGPDAY rules (these mirror apply_logic_checks() and apply_cigpday_rule() in section 5).
+rules <- data.frame(
+  step   = c(STEP_LOGIC, STEP_LOGIC, STEP_LOGIC, STEP_LOGIC, STEP_CIGPDAY),
+  column = c("SYSBP", "DIABP", "CIGPDAY", "CIGPDAY", "CIGPDAY"),
+  type   = c("na", "na", "na", "recode", "recode"),
+  rule   = c("SYSBP <= DIABP", "SYSBP <= DIABP", "Current smoker with CIGPDAY = 0",
+             "Non-smoker with CIGPDAY > 0", "Non-smoker with CIGPDAY missing"),
+  action = c("Set to missing", "Set to missing", "Set to missing", "Recoded to 0", "Recoded to 0"),
+  rationale = c(rep("Physiologically impossible; the erroneous reading cannot be identified, so both are set to missing", 2),
+                "A current smoker must smoke more than 0 cigarettes per day",
+                "CIGPDAY is 0 for non-smokers by definition",
+                "CIGPDAY is 0 for non-smokers by definition (deterministic fill, not imputation)"),
+  stringsAsFactors = FALSE)
+
+# Plausibility-limit rules, written from CUTOFFS_PRIMARY so the table always matches the config.
+cut_rule <- function(col) {
+  txt <- sapply(names(SEX_LABELS), function(code) {
+    p <- CUTOFFS_PRIMARY[[col]][[code]]
+    paste(c(if (!is.na(p[1])) paste0("< ", p[1]), if (!is.na(p[2])) paste0("> ", p[2])), collapse = " or ")
+  })
+  txt <- if (length(unique(txt)) == 1) txt[[1]] else paste(paste0(unname(SEX_LABELS), ": ", txt), collapse = "; ")
+  paste(txt, CUTOFF_UNITS[[col]])
+}
+rules <- rbind(rules, data.frame(step = STEP_PRIMARY, column = names(CUTOFFS_PRIMARY), type = "na",
+                                 rule = sapply(names(CUTOFFS_PRIMARY), cut_rule), action = "Set to missing",
+                                 rationale = unname(CUTOFF_RATIONALE[names(CUTOFFS_PRIMARY)]),
+                                 stringsAsFactors = FALSE))
+
+# Counts by sex for the primary outcome's cohort, taken from the logs.
+na_p  <- NAN_LOG[NAN_LOG$outcome == PRIMARY_OUTCOME, ]
+rec_p <- RECODE_LOG[RECODE_LOG$outcome == PRIMARY_OUTCOME, ]
+count_sex <- function(r) {
+  log <- if (r$type == "na") na_p else rec_p
+  val <- if (r$type == "na") "n_nan" else "n_recoded"
+  sapply(unname(SEX_LABELS), function(s) sum(log[[val]][log$step == r$step & log$column == r$column & log$sex == s]))
+}
+counts <- t(sapply(seq_len(nrow(rules)), function(i) count_sex(rules[i, ])))
+colnames(counts) <- unname(SEX_LABELS)
+
+# Guard: the table must account for every logged change (so no cleaning step is missing from the table).
+stopifnot(sum(counts[rules$type == "na", ]) == sum(na_p$n_nan),
+          sum(counts[rules$type == "recode", ]) == sum(rec_p$n_recoded))
+
+a2 <- data.frame(Variable = rules$column, Rule = rules$rule, Action = rules$action, Rationale = rules$rationale,
+                 counts, Total = rowSums(counts), check.names = FALSE, stringsAsFactors = FALSE)
+save_table(a2, "appendix_A2_data_cleaning")
+knitr::kable(a2, row.names = FALSE,
+             caption = paste0("Table A2. Values set to missing or recoded during cleaning (", OUTCOMES[[PRIMARY_OUTCOME]]$label,
+                              " cohort, n = ", format(nrow(df_primary), big.mark = ","), "). No participants were ",
+                              "excluded; values set to missing were multiply imputed."))
+```
+
+## Table A3. Missing data and predictors of missingness
+
+```{r appendix-a3, include=TRUE}
+# Missingness per covariate (after cleaning, before imputation) and the observed variables that predict it
+# (separate logistic regressions, same predictors as section 10). Only predictors with p < 0.05 are listed.
+dm <- df_primary
+dm$EVENT  <- dm[[OUTCOMES[[PRIMARY_OUTCOME]]$event]]
+dm$female <- as.integer(dm$SEX == 2)
+n_all <- nrow(dm)
+
+a3_rows <- lapply(covs, function(v) {
+  n_miss <- sum(is.na(dm[[v]]))
+  sig <- if (n_miss < 20) "Too few missing values to model" else {
+    dm$miss <- as.integer(is.na(dm[[v]]))
+    fit <- tryCatch(glm(reformulate(predictors, response = "miss"), data = dm, family = binomial),
+                    error = function(e) NULL)
+    if (is.null(fit)) "Model could not be fitted" else {
+      cf <- summary(fit)$coefficients[-1, , drop = FALSE]
+      cf <- cf[cf[, "Pr(>|z|)"] < 0.05, , drop = FALSE]
+      if (nrow(cf) == 0) "None (p >= 0.05)" else
+        paste(sprintf("%s: OR %.2f (p %s)", rownames(cf), exp(cf[, "Estimate"]),
+                      ifelse(cf[, "Pr(>|z|)"] < 0.001, "< 0.001", sprintf("= %.3f", cf[, "Pr(>|z|)"]))),
+              collapse = "; ")
+    }
+  }
+  data.frame(Variable = v, `Missing, n (%)` = fmt_pct(n_miss, n_all), n_missing = n_miss,
+             `Predictors of missingness (p < 0.05)` = sig, check.names = FALSE, stringsAsFactors = FALSE)
+})
+a3 <- do.call(rbind, a3_rows)
+a3 <- a3[order(-a3$n_missing), ]
+a3$n_missing <- NULL
+
+incomplete <- sum(!complete.cases(dm[covs]))
+a3 <- rbind(a3, data.frame(Variable = "Any variable (incomplete cases)", `Missing, n (%)` = fmt_pct(incomplete, n_all),
+                           `Predictors of missingness (p < 0.05)` = "-", check.names = FALSE))
+save_table(a3, "appendix_A3_missing_data")
+knitr::kable(a3, row.names = FALSE,
+             caption = paste0("Table A3. Missing data in the ", OUTCOMES[[PRIMARY_OUTCOME]]$label, " cohort (n = ",
+                              format(n_all, big.mark = ","), ") after cleaning. Predictors from separate logistic ",
+                              "regressions of missingness on ", paste(predictors, collapse = ", "),
+                              " (ORs per unit; female = 1). Alcohol, outcome and follow-up time were complete."))
+```
+
+## Table A4. Proportional hazards tests
+
+```{r appendix-a4, include=TRUE}
+# Summary of the cox.zph p-values computed in section 13 (ph_p: terms x imputations).
+a4 <- data.frame(Term = rownames(ph_p),
+                 `Median p` = sprintf("%.3f", apply(ph_p, 1, median)),
+                 `Min p`    = sprintf("%.3f", apply(ph_p, 1, min)),
+                 `Max p`    = sprintf("%.3f", apply(ph_p, 1, max)),
+                 check.names = FALSE, stringsAsFactors = FALSE)
+save_table(a4, "appendix_A4_proportional_hazards")
+knitr::kable(a4, row.names = FALSE, align = c("l", "r", "r", "r"),
+             caption = paste0("Table A4. Proportional hazards tests (scaled Schoenfeld residuals, cox.zph) for ",
+                              PRIMARY_MODEL, ", ", OUTCOMES[[PRIMARY_OUTCOME]]$label, ", across ", ncol(ph_p),
+                              " imputed datasets. p < 0.05 suggests the hazard ratio changes over follow-up."))
+```
+
+## Figure A1. Observed and imputed distributions
+
+```{r appendix-fig-a1, include=TRUE, fig.width=7, fig.height=5, fig.cap=sprintf("Figure A1. Distributions of observed (black) and imputed (red, pooled across %d datasets) values for the continuous variables imputed by predictive mean matching in the total CVD cohort. Cigarettes per day is shown for current smokers only, as it was imputed among smokers. Similar shapes indicate plausible imputations.", M)}
+# Figure A1: observed vs imputed values for each continuous variable that was actually imputed (primary outcome).
+# Built from the mids object, so it always matches the imputation. CIGPDAY is compared among smokers only,
+# because it was imputed among smokers (non-smokers are fixed at 0 and would distort the observed curve).
+dens_vars <- intersect(c("GLUCOSE", "TOTCHOL", "BMI", "SYSBP", "DIABP", "CIGPDAY"), names(imp_primary$nmis))
+dens_vars <- dens_vars[imp_primary$nmis[dens_vars] > 0]
+stopifnot(length(dens_vars) > 0)
+
+dens_df <- do.call(rbind, lapply(dens_vars, function(v) {
+  dat <- imp_primary$data
+  obs <- if (v == "CIGPDAY") dat[[v]][!is.na(dat[[v]]) & dat$CURSMOKE == 1] else dat[[v]][!is.na(dat[[v]])]
+  imp <- unlist(imp_primary$imp[[v]], use.names = FALSE)
+  lab <- sprintf("%s%s\n(%s imputed)", v, if (v == "CIGPDAY") ", smokers" else "", fmt_n(imp_primary$nmis[[v]]))
+  rbind(data.frame(variable = lab, value = obs, source = "Observed"),
+        data.frame(variable = lab, value = imp, source = "Imputed"))
+}))
+dens_df$source <- factor(dens_df$source, levels = c("Observed", "Imputed"))
+
+fig_a1 <- ggplot(dens_df, aes(x = value, colour = source)) +
+  geom_density(linewidth = 0.6) +
+  facet_wrap(~ variable, scales = "free", ncol = 3) +
+  scale_colour_manual(values = c(Observed = "black", Imputed = "firebrick"), name = NULL) +
+  labs(x = NULL, y = "Density") +
+  theme_classic(base_size = 10) +
+  theme(legend.position = "top", strip.background = element_blank())
+if (EXPORT_CSV) ggsave(file.path(OUT_DIR, "appendix_figure_A1_imputation.png"), fig_a1, width = 7,
+                       height = 1 + 2.2 * ceiling(length(dens_vars) / 3), dpi = 300)
+fig_a1
+```
+
+# Session information
+
+```{r session-info, include=TRUE}
+# R version and package versions used to produce this document (for reproducibility).
+sessionInfo()
+```
